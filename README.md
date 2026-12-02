@@ -4,7 +4,7 @@ A small durable Rust key-value store with a separate read path, an append-only l
 
 The main path is the blocking server and client/console. `cargo build` builds only those two packages. Only operational code lives in `crates/`; maintained tests, the subprocess validator, and the independent persistence model live in root `tests/`.
 
-Experimental policies, fault hooks, and benchmark drivers have been removed. Their source remains in Git at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). The [comparison record](docs/comparison-matrix.md) and interview Q&A, [expectations vs reality](docs/expectations-vs-reality.md), preserve the earlier findings and measurement limits; they are not fresh evidence for the cleaned code.
+Experimental policies, fault hooks, and benchmark drivers have been removed. Their source remains in Git at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). The [comparison record](docs/comparison-matrix.md) preserves the earlier findings and measurement limits; these are historical evidence, not fresh measurements of the cleaned code. Their implications are explained inline in the walkthrough.
 
 Timing counters and the metrics exporter are also retired. Byte accounting, quotas, deadlines, allocation checks, and all durability ordering remain. No benchmark-only interface is needed to run the current tests.
 
@@ -18,9 +18,9 @@ The dataset fits in RAM. Authentication, distribution, replication, and huge str
 
 ## Interview reading route
 
-Use the [architecture walkthrough](docs/architecture.md) as the presentation: promise, owners, one SET, one GET, errors, recovery, compaction, and limits. It includes source stops, alternatives, PDF quotes, and a requirements-to-evidence table. Implementation helpers stay private; no trait layer is needed for a single storage implementation.
+Use the [architecture walkthrough](docs/architecture.md) as the presentation: promise, owners, one SET, one GET, errors, recovery, compaction, and limits. Each section answers likely reviewer questions, with alternatives, measurements, and caveats beside the decision. It also includes source stops, PDF quotes, and a requirements-to-evidence table. Implementation helpers stay private; no trait layer is needed for a single storage implementation.
 
-Keep [expectations vs reality](docs/expectations-vs-reality.md) for interview follow-up questions and [validation coverage](docs/validation.md) for the limits of our evidence. The demo below uses only the blocking server.
+The former Q&A is folded into that document; [expectations vs reality](docs/expectations-vs-reality.md) is now a topic index. Keep [validation coverage](docs/validation.md) for the exact limits of current checks. The demo below uses only the blocking server.
 
 ## Build and validate
 

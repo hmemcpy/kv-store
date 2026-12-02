@@ -1,6 +1,6 @@
 # A small, durable key-value store
 
-**Historical design proposal, not the assignment PDF.** Start with the [current architecture walkthrough](architecture.md) for the presentation and the mapping to the PDF's requirements. This document preserves the original choices and experiment plan; benchmark drivers and fault hooks have since been retired. Use [current validation coverage](validation.md) and [expectations vs reality](expectations-vs-reality.md) for what was implemented and measured, including gaps.
+**Historical design proposal, not the assignment PDF.** Start with the [current design walkthrough](architecture.md) for the presentation, inline reviewer Q&A, and mapping to the PDF's requirements. This document preserves the original choices and experiment plan; benchmark drivers and fault hooks have since been retired. The walkthrough folds in expectations versus reality; [current validation coverage](validation.md) records the remaining checks and gaps.
 
 ## Scope and assumptions
 
