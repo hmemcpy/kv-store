@@ -32,10 +32,10 @@ pub(crate) const MAX_KEY: usize = 1 << 20;
 pub(crate) const MAX_VALUE: usize = 64 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Key(Vec<u8>);
+pub struct Key(Box<[u8]>);
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Value(Vec<u8>);
+pub struct Value(Box<[u8]>);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -103,9 +103,10 @@ impl std::error::Error for WriteError {}
 
 impl Key {
     pub fn new(bytes: Vec<u8>) -> Result<Self, Rejection> {
-        (bytes.len() <= MAX_KEY)
-            .then_some(Self(bytes))
-            .ok_or(Rejection::TooLarge)
+        if bytes.len() > MAX_KEY {
+            return Err(Rejection::TooLarge);
+        }
+        Ok(Self(bytes.into_boxed_slice()))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -121,9 +122,10 @@ impl std::borrow::Borrow<[u8]> for Key {
 
 impl Value {
     pub fn new(bytes: Vec<u8>) -> Result<Self, Rejection> {
-        (bytes.len() <= MAX_VALUE)
-            .then_some(Self(bytes))
-            .ok_or(Rejection::TooLarge)
+        if bytes.len() > MAX_VALUE {
+            return Err(Rejection::TooLarge);
+        }
+        Ok(Self(bytes.into_boxed_slice()))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -134,6 +136,6 @@ impl Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TenantId(u64);
 
-// Arc owns the Vec without copying its payload. The map retains one reference;
+// Arc shares the fixed-length value bytes. The map retains one reference;
 // a response may keep one after its key is overwritten.
 type SharedValue = Arc<Value>;

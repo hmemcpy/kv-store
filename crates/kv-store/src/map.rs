@@ -256,7 +256,7 @@ impl Tenant {
                     let mut copy = crate::format::byte_buffer(len).map_err(|_| Rejection::Busy)?;
                     copy.copy_from_slice(value.as_bytes());
                     metrics.get_copied_bytes.fetch_add(len as u64, Relaxed);
-                    Arc::new(Value(copy))
+                    Arc::new(Value(copy.into_boxed_slice()))
                 } else {
                     value.clone()
                 };

@@ -1,9 +1,9 @@
 //! The byte types cannot bypass their checked constructors:
 //! ```compile_fail
-//! let key = kv_store::Key(vec![0]);
+//! let key = kv_store::Key(vec![0].into());
 //! ```
 //! ```compile_fail
-//! let value = kv_store::Value(vec![0]);
+//! let value = kv_store::Value(vec![0].into());
 //! ```
 //! ```compile_fail
 //! let request = kv_store::Command::Set { key: vec![0], value: vec![1] };

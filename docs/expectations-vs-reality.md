@@ -42,6 +42,16 @@
 
 **Follow-up: Is sharing always cheaper?** No. Reference counting has a cost, and small copies may be cheap. We found no eligible crossover favoring copies in the tested range. Allocation counts were unavailable, and some large-value p99 samples were too small for selection.
 
+## Q: Did making payload storage fixed-length help?
+
+**A:** It reduced representation size, not the amount of shared mutable state: our public byte wrappers were already read-only. Switching their backing storage from `Vec<u8>` to `Box<[u8]>` reduced each wrapper from 24 to 16 bytes and `Command` from 48 to 32 bytes on the tested x86-64 build. With 65,536 small entries, paired sampled peak RSS fell 5.8%; boxing only keys reproduced the benefit. We did not establish extra RSS savings from boxing values or a general request-speed improvement.
+
+**Follow-up: Did the smaller layout make every workload cheaper?** No. Some small working sets used slightly more memory. The first 64-client hot-key run lost 11.1% throughput and added 15.4% SET p99. We retained that result and ran controls: identical binaries also shifted SET p99 by 16.1%, and a ten-times-longer changed-code comparison showed −2.6% throughput and −0.4% SET p99, within its control variation. This supports the storage simplification, not a claim of exact runtime neutrality. All 88 trials passed restart checks and completed 6,301,440 requests without rejection or unknown outcomes.
+
+**Follow-up: Why not make everything immutable?** Buffers must fill, indexes must accept writes, and the writer must advance durable state. We retain those local changes and the existing immutable configuration/compaction inputs. A consume-by-value publication stage could remove the empty-key replacement used to transfer ownership, but remains an unimplemented follow-up. Full-copy snapshots already measured poorly; persistent maps are a different, unmeasured choice.
+
+**Follow-up: Is boxing zero-copy?** Not for every input. `into_boxed_slice()` can shrink or reallocate spare capacity. Empty bytes, binary data, checked size limits and `Arc<Value>` sharing remain unchanged. See the [immutability study](immutability.md) for paired ranges, controls and reproduction evidence.
+
 ## Q: Why bound both job count and bytes?
 
 **A:** A queue with 128 jobs is not a memory bound when jobs have different sizes or uploads are incomplete. At 112 clients sending 1 MiB values, count-only admission reached about 112 MiB of reservations. The 32/64 MiB byte-budget arms held peaks to about 31/63 MiB. The default 64 MiB budget admitted 63 pending maximum-value writes in a paused-writer check, then refused the next value header before its body arrived.

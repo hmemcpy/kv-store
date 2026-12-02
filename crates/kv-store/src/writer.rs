@@ -803,7 +803,7 @@ impl Writer {
         let mut count = 0;
         let mut assign = |index: &mut crate::map::Index, job: &mut Prepared| {
             index.insert(
-                std::mem::replace(&mut job.key, Key(Vec::new())),
+                std::mem::replace(&mut job.key, Key(Box::default())),
                 job.value.clone(),
             );
             count += 1;
