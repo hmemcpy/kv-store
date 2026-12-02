@@ -1,6 +1,6 @@
 # Blocking TCP versus Tokio TCP
 
-> Historical comparison. Both TCP servers remain operational, but the benchmark drivers and fault hooks were retired. Their source is at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Reproduce measurements using their recorded revisions; see [validation.md](validation.md) for current checks.
+> Benchmark drivers and fault hooks are available at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Measurements apply to their recorded revisions. Both current TCP servers share the checks in [validation.md](validation.md).
 
 `kv-tokio-server` is an experimental network front end for the same storage engine as `kv-server`. It does not change the writer queue, durability rule, file format, recovery, or compaction. Each connection runs one command at a time. Tokio waits for socket readiness and for the writer's SET reply without dedicating an operating system thread to each connection. A dropped reply does not cancel an admitted write.
 
@@ -85,9 +85,9 @@ Cells show **blocking / Tokio**. Rates, p99s, sampled peak resident memory (RSS)
 
 Keep blocking as the reference for small connection counts. Tokio is a credible option when many sockets must stay open or thread count is a constraint. Retest on the intended host before choosing a default or setting a performance target. The [raw records](results/a10-6ad7092/) include p50/p95/p99, trial ranges, counts, resource samples, server metrics, history and restart evidence, and exact commands and binary hashes. Their absolute paths describe the original measurement orb. `run-a10.sh` is the captured original invocation; the commands above work from the current repository with fresh output paths.
 
-## Independent coordinator checks
+## Independent checks
 
-The integrated source at [6ad7092](https://github.com/hmemcpy/kv-store/commit/6ad709238830ed93f161b5e16146a2d0dc1068cb) contains the same Tokio source byte for byte. Its full `scripts/check.sh` and GitHub validation job passed. The coordinator independently recomputed the table's highlighted medians and audited all 72 trial records: alternating order, successful restart checks, offered/dispatched/completed accounting, and zero rejected, uncertain, or failed dispatched operations. The 18 saved history gates are short normal-path checks, not histories of every timed operation.
+The integrated source at [6ad7092](https://github.com/hmemcpy/kv-store/commit/6ad709238830ed93f161b5e16146a2d0dc1068cb) contains the same Tokio source byte for byte. Its full `scripts/check.sh` and GitHub validation job passed. Independent checks recomputed the table's highlighted medians and audited all 72 trial records: alternating order, successful restart checks, offered/dispatched/completed accounting, and zero rejected, uncertain, or failed dispatched operations. The 18 saved history gates are short normal-path checks, not histories of every timed operation.
 
 A separate release-build rerun on the integrated revision used two alternating trials per variant, 128 idle sockets, one active client, 100 offered operations/s, and 200 operations per trial. All 800 operations completed, all four restart checks passed, and peak threads were again 132 versus 11. The [rerun records](results/a10-6ad7092/coordinator-idle128/) include the exact arguments and host information. This confirms the thread-count result; it does not expand the throughput claim.
 

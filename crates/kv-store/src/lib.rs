@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 //! A single-node byte-string store with durable SET and independent GET.
-//!
-//! Byte types require checked constructors. Read leases and byte reservations
-//! cannot be forged or duplicated.
 
 #[cfg(doctest)]
 #[path = "../../../tests/kv-store/doctests.rs"]
@@ -133,6 +130,4 @@ impl Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TenantId(u64);
 
-// Arc shares the fixed-length value bytes. The map retains one reference;
-// a response may keep one after its key is overwritten.
 type SharedValue = Arc<Value>;

@@ -20,8 +20,6 @@ pub(crate) struct Directory {
     new_lock: bool,
 }
 
-// A sealed reference is replay-only; the sole active handle can append. An
-// unlisted rewrite is a plain File, not an active append target.
 pub(crate) struct Active {
     id: SegmentId,
     len: u64,
@@ -66,7 +64,6 @@ fn segment_id(name: &str) -> Option<SegmentId> {
 
 impl Directory {
     pub(crate) fn prepare_path(path: &Path) -> io::Result<PathBuf> {
-        // Sync the parent if this server created the final directory entry.
         let path = if path.is_absolute() {
             path.to_owned()
         } else {
@@ -155,8 +152,6 @@ impl Directory {
     }
 
     pub(crate) fn finish_output(&self, id: SegmentId) -> io::Result<()> {
-        // The same writer allocates rotation and compaction IDs. Only this
-        // process can install a segment under a final name.
         fs::rename(self.temp_path(), self.path.join(segment_name(id)))?;
         self.sync()
     }
@@ -224,8 +219,7 @@ impl Directory {
         if replay.remaining != 0 {
             file.set_len(len)?;
         }
-        // A process restart can replay complete, unsynced bytes from the OS
-        // cache. Make that state durable before serving reads or sealing it.
+        // Complete records replayed from the OS cache may still be unsynced.
         file.sync_all()?;
         let active = Active {
             id: manifest.active,
@@ -233,8 +227,7 @@ impl Directory {
             file,
         };
 
-        // Recovery has validated every referenced file before considering any
-        // deletion. Advance the high-water mark before deleting newer orphans.
+        // Segment IDs from orphan files must not be reused.
         let mut high = manifest.high_water;
         let mut orphans = Vec::new();
         let mut referenced: HashSet<_> = manifest.sealed.iter().map(|s| s.id).collect();

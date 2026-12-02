@@ -147,7 +147,7 @@ fn shutdown_drains_accepted_writes_with_bounded_batches() -> Result<()> {
             "--batch-bytes",
             "64",
             // A v1 segment header is 24 bytes. This target forces each batch
-            // into its own segment, exposing the cap without telemetry.
+            // into its own segment.
             "--segment-bytes",
             "24",
         ],

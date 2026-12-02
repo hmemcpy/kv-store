@@ -1,16 +1,16 @@
 # Immutability pass
 
-> Historical measurements; the boxed payload representation remains operational. Retired benchmark drivers are available at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Reproduce results with their recorded revisions, not current binaries.
+> Benchmark drivers are available at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Measurements apply to their recorded revisions, not current binaries. The current payload representation is boxed bytes.
 
-**Use fixed-length storage for completed keys and values; retain mutation where the store must track changing state.** `Key` and `Value` now use `Box<[u8]>`. This makes their representation smaller and removes unused growth capacity. The public API was already read-only; this is not a new consistency or deep-immutability guarantee.
+**Use fixed-length storage for completed keys and values; retain mutation where the store must track changing state.** `Key` and `Value` use `Box<[u8]>`, which has a smaller representation than `Vec<u8>` and no unused growth capacity. Both representations support a read-only public API; boxing alone does not establish immutability.
 
 The measured benefit is about 6% lower sampled peak server memory for 65,536 small entries. There is no reliable general speedup. A possible hot-key slowdown in the first run did not survive longer runs and identical-binary controls. These results justify the small representation change, not a rewrite around immutable maps.
 
 ## Freeze payloads after construction
 
-Public constructors still accept `Vec<u8>`, check length, then call `into_boxed_slice()`. Empty and arbitrary binary bytes remain valid. Constructors retain the 1 MiB key and 64 MiB value hard limits; the ordinary SET policy still defaults to 1 KiB keys and 1 MiB values. Recovery must continue reading existing records after admission limits decrease. No wire format, disk format, durability ordering, quota or default changed.
+Public constructors accept `Vec<u8>`, check length, then call `into_boxed_slice()`. Empty and arbitrary binary bytes are valid. Constructors enforce the 1 MiB key and 64 MiB value hard limits; the ordinary SET policy defaults to 1 KiB keys and 1 MiB values. Recovery must read existing records after admission limits decrease.
 
-`Box<[u8]>` has fixed length but permits byte mutation through exclusive access. Our wrappers expose only `&[u8]`, and `Arc<Value>` continues sharing values with readers after an overwrite. The parser and replay reader still fill mutable buffers before constructing the completed payload. Converting a vector with spare capacity may shrink/reallocate it; construction is not universally zero-copy.
+`Box<[u8]>` has fixed length but permits byte mutation through exclusive access. The wrappers expose only `&[u8]`, and `Arc<Value>` shares values with readers after an overwrite. The parser and replay reader fill mutable buffers before constructing the completed payload. Converting a vector with spare capacity may shrink/reallocate it; construction is not universally zero-copy.
 
 Measured with safe `size_of` on Rust 1.91.1, Linux x86-64:
 
@@ -28,22 +28,22 @@ These are type layouts, not total allocation sizes or a stable Rust ABI. The ent
 | Key only vs both vectors | 15,890 → 14,848 KiB | −6.6% [−6.9%, −6.2%] |
 | Identical vector binary on both sides | 15,964 → 15,952 KiB | −0.1% [−1.0%, +1.6%] |
 
-Boxing keys alone reproduced the memory benefit. These separate matched comparisons do not establish an additional RSS benefit from boxing values. We keep the latter for its fixed length and smaller `Value`/`Command` layout, not an invented heap saving. Small working sets sometimes used more sampled memory: read-heavy was +4.0% and the initial 64-client hot case +3.3%. The longer hot case was −0.1%. Do not generalize the small-entry result to every workload.
+Boxing keys alone reproduced the memory benefit. These separate matched comparisons do not establish an additional RSS benefit from boxing values. Boxed values provide fixed length and a smaller `Value`/`Command` layout. Small working sets sometimes used more sampled memory: read-heavy was +4.0% and the initial 64-client hot case +3.3%. The longer hot case was −0.1%. Do not generalize the small-entry result to every workload.
 
 ## Keep state changes explicit and locally owned
 
-| Area | Current ownership and mutation | Decision |
+| Area | Ownership and mutation at the measured revision | Decision |
 | --- | --- | --- |
-| Completed payloads, `lib.rs` | Private byte wrappers; callers cannot mutate bytes or grow them | Changed the backing storage to boxed slices; retain shared values |
+| Completed payloads, `lib.rs` | Private byte wrappers; callers cannot mutate bytes or grow them | Use boxed slices and shared values |
 | Configuration and tenant registry, `engine.rs` / `support.rs` | Built during startup; configuration shared through `Arc<Config>`, registry read thereafter | Already read-only during service; changing container types has no measured benefit |
 | Decoder and recovery buffers, `resp.rs` / `format.rs` | One owner fills bytes incrementally or reads a known-length record | Retain local mutation; freeze completed payloads at the checked constructor |
 | Live indexes, `map.rs` | One writer publishes updates; readers briefly take a tenant read lock | Retain the mutable HashMap and RwLock; release the lock before network output |
 | Writer, `writer.rs` | One owner advances the active log, quotas, manifest and compaction state | Retain mutation; immutable copies would not remove sequencing or disk I/O |
 | Compaction input, `writer.rs` | A sealed prefix is already shared as `Arc<[Sealed]>`; the worker uses a private replay map | Keep the immutable input and local mutable work; the writer alone installs manifests |
 | Admission and reservations, `engine.rs` / `support.rs` | A mutex coordinates stopping/admission; atomics enforce byte limits and release charges | Retain synchronization; these counters are correctness state, not disposable observations |
-| Publication ownership, `writer::publish` | Replaces a prepared key with an empty key to move it into the map while retaining its reply and reservation | Candidate for a separate consume-by-value refactor; not changed in this pass apart from the empty boxed placeholder |
+| Publication ownership, `writer::publish` | Replaces a prepared key with an empty key to move it into the map while retaining its reply and reservation | Candidate for a consume-by-value refactor; not measured |
 
-The last row is the next useful simplification to examine. A publication stage could consume prepared jobs and return their pending completions. It must preserve grouped/coalesced assignments, partial publication failures, reservation lifetimes and exactly one completion per accepted job. We have not implemented or measured that refactor, and will not call it a performance improvement in advance.
+A publication stage could consume prepared jobs and return their pending completions. It must preserve assignment ordering, partial publication failures, reservation lifetimes and exactly one completion per accepted job. Its performance is unmeasured.
 
 The existing [snapshot experiment](core-sweeps.md) supplies a reason not to replace the live index casually: at 4,096 keys it raised GET/SET p99 by 78%/131% and CPU by 43%, despite shortening the lookup phase. Those are historical results, not new boxed-payload timings. It copies whole HashMaps while sharing values; it says nothing decisive about persistent trees that share unchanged index nodes.
 

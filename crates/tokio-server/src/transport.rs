@@ -1,6 +1,3 @@
-//! Optional async TCP adapter. Storage, recovery, and durability belong to
-//! kv-store; no filesystem synchronization runs on Tokio worker threads.
-
 use kv_store::{Command, Config, Engine, Reply, Store, WriteError};
 use std::{
     io::{self, BufRead, Write},
@@ -22,7 +19,6 @@ pub(super) fn run(config: Config) -> io::Result<()> {
         .enable_io()
         .enable_time()
         .build()?;
-    // Recovery and writer join run outside the Tokio runtime.
     let engine = Engine::start(config.clone())?;
     let serving = runtime
         .block_on(async { serve(TcpListener::from_std(listener)?, &config, engine.store()).await });
@@ -83,7 +79,7 @@ async fn serve(listener: TcpListener, config: &Config, store: Store) -> io::Resu
                     }
                     connections.spawn(connection(socket, config.io_timeout(), store.clone(), shutdown.subscribe()));
                 }
-                Ok(_) => {} // Close excess connections without spawning a task.
+                Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => break Err(error),
             },
@@ -191,7 +187,6 @@ async fn connection(
             }
         };
 
-        // An admitted SET keeps running and may reply even after the listener stops.
         let end = deadline_after(Instant::now(), io_timeout)?;
         timeout_at(end, send(wire.get_mut(), &reply))
             .await

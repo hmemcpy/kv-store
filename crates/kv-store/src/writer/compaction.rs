@@ -1,5 +1,3 @@
-//! Sealed-log rewriting. The worker builds and syncs an unlisted file; only
-//! the writer installs its manifest and then deletes the old prefix.
 use super::Writer;
 use crate::{
     Key, TenantId, Value,
@@ -60,7 +58,6 @@ impl Writer {
         if max_worthwhile < SEGMENT_HEADER as u64 {
             return;
         }
-        // Leave room for incoming writes and a small allowance for metadata.
         let write_room = (self.config.disk / 10).min(self.config.segment);
         let filesystem_room = (self.config.disk / 100).min(1 << 20);
         let output_limit = max_worthwhile.min(
@@ -150,8 +147,7 @@ impl Writer {
         }
         if let Err(e) = self.install_compaction(id, prefix, len) {
             self.fail_closed("installing compaction", &e);
-            // No cleanup: at or after rename some or all of these names can
-            // be needed. Only a later successful recovery may remove them.
+            // Either manifest may still reference these files until recovery.
         }
     }
 
@@ -173,9 +169,7 @@ impl Writer {
         self.dir.sync()?;
         let reclaimed = prefix.iter().map(|s| s.len).sum::<u64>();
         self.disk_bytes -= reclaimed;
-        // Do not immediately rewrite a lone already-compacted segment.
-        // If a rotation extended the prefix while output was written, attempt
-        // that new prefix next; newer records still replay last.
+        // A rotation during the rewrite leaves a newer prefix eligible.
         self.last_attempt = Some(id);
         Ok(())
     }
@@ -197,8 +191,6 @@ fn compact(
     budget: RewriteBudget,
 ) -> io::Result<Option<u64>> {
     let RewriteBudget { memory, disk } = budget;
-    // Includes hash table slack and owned byte headers; I/O uses one fixed
-    // buffer and a transient payload, charged before reading it.
     const ENTRY_HEADROOM: usize = 256;
     const BUFFER: usize = 8 << 10;
     let mut latest = HashMap::<TenantId, HashMap<Key, Value>>::new();

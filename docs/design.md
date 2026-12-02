@@ -1,14 +1,14 @@
 # A small, durable key-value store
 
-**Historical design proposal, not the assignment PDF.** Start with the [current design walkthrough](architecture.md) for the presentation, inline reviewer Q&A, and mapping to the PDF's requirements. This document preserves the original choices and experiment plan; benchmark drivers and fault hooks have since been retired. The walkthrough folds in expectations versus reality; [current validation coverage](validation.md) records the remaining checks and gaps.
+Design specification and comparative validation plan. The [architecture overview](architecture.md) describes the implementation, measured tradeoffs, and assignment requirements. Experimental interfaces below apply to the [comparison sources](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9), not the current binaries. See [validation coverage](validation.md) for supported checks and gaps.
 
 ## Scope and assumptions
 
-This is an interview design for a single-node store exposing GET and SET. The goal is a small implementation whose concurrency and recovery rules I can explain and test. Performance matters within those guarantees.
+The single-node store exposes GET and SET. Explicit concurrency and recovery guarantees constrain performance choices.
 
 The server runs on one machine and binds to loopback. All local clients are trusted and share one configured, stable tenant ID. Internally, a tenant registry maps IDs to stores, and persisted records contain that ID. Multiple authenticated tenants and distribution are future extensions. The live dataset fits in RAM. Keys and values are byte sequences.
 
-The initial baseline uses Rust's standard library, blocking TCP connections, a dedicated writer thread, and a background compactor. The owner subsequently approved Tokio in tests, benchmarks, and the TCP connection layer. The blocking baseline remains a comparison reference, and an async connection layer retains the dedicated writer and the same guarantees. Suggested numeric limits below are starting assumptions. No throughput or latency claims have been measured.
+The baseline uses Rust's standard library, blocking TCP connections, a dedicated writer thread, and a background compactor. Tokio is permitted in tests, benchmarks, and the TCP connection layer. The optional async connection layer uses the same writer and guarantees. Numeric limits below are starting assumptions; the [comparison record](comparison-matrix.md) gives measurements and their limits.
 
 The durability promise assumes a local filesystem and storage device that honor successful file and directory synchronization. Later storage damage is a separate failure mode. Checksums detect accidental corruption with finite probability.
 
@@ -55,7 +55,7 @@ One writer provides an explicit append order and makes batching straightforward.
 
 The strongest simpler alternative is a Redis-style command loop owning all maps. That removes concurrent map access, but synchronous durability can delay command execution, including reads. The separate read path is justified by the chosen requirement to continue serving committed values during slow synchronization.
 
-ArcSwap and persistent maps could reduce reader lock contention. They introduce snapshot construction and retention costs. Per-key atomic slots still need a strategy for concurrent insertion into the key index. I would revisit those choices only after measuring publication contention.
+ArcSwap and persistent maps could reduce reader lock contention. They introduce snapshot construction and retention costs. Per-key atomic slots still need a strategy for concurrent insertion into the key index. Measured publication contention would justify reconsidering these choices.
 
 Blocking connection threads are adequate for the initial bounded local workload. Tokio is an alternative if many idle connections make that model costly. It could replace network scheduling while the dedicated writer keeps its role. Rayon supplies CPU parallelism that this baseline does not require.
 
@@ -63,7 +63,7 @@ Blocking connection threads are adequate for the initial bounded local workload.
 
 Use RESP2 arrays of bulk strings for GET key and SET key value. Match command names case-insensitively and preserve key/value bytes exactly. Require CRLF in protocol delimiters, including when split across socket reads. Consume payloads by byte length, so CRLF inside a value is ordinary data.
 
-Replies are +OK, a bulk byte string, a null bulk string for missing, or an error beginning with -ERR. Empty keys and values are valid, following Redis byte-string semantics. This corrects the earlier proposed empty-key rejection, which had no workload justification.
+Replies are +OK, a bulk byte string, a null bulk string for missing, or an error beginning with -ERR. Empty keys and values are valid, following Redis byte-string semantics.
 
 The reader handles bounded headers, checked decimal arithmetic, exact body lengths, partial reads, and unread bytes for subsequent requests. A command decoder constructs Get or Set only after its argument structure is valid. A complete bounded unsupported command gets an error and the connection can continue. Malformed or oversized requests close the connection after an error where practical. Socket read/write deadlines limit incomplete requests and slow replies.
 
@@ -73,7 +73,7 @@ The protocol is a documented GET/SET subset. Redis clients that automatically se
 
 ## Rust design requirements
 
-Use idiomatic safe Rust throughout the server, integration harness, and benchmark variants. Forbid unsafe code in project crates with `#![forbid(unsafe_code)]`. Prohibit `unwrap()` and `expect()` in production and benchmark code. The owner subsequently permitted `unwrap()` in tests, with any Clippy allowance scoped to test code; `expect()` remains prohibited. Use Clippy's `unwrap_used` and `expect_used` deny lints alongside formatting and compiler checks. Test functions can return Result and use assertions to describe expected behavior. Production control flow must handle invalid input, channel closure, poisoned locks, and I/O failure explicitly. Avoid unchecked indexing, lossy length conversions, and panic-based handling of expected failures.
+Use idiomatic safe Rust throughout the server, integration harness, and benchmark variants. Forbid unsafe code in project crates with `#![forbid(unsafe_code)]`. Prohibit `unwrap()` and `expect()` in production and benchmark code. Tests may use `unwrap()` with Clippy allowances scoped to test code; `expect()` is prohibited. Use Clippy's `unwrap_used` and `expect_used` deny lints alongside formatting and compiler checks. Test functions can return Result and use assertions to describe expected behavior. Production control flow must handle invalid input, channel closure, poisoned locks, and I/O failure explicitly. Avoid unchecked indexing, lossy length conversions, and panic-based handling of expected failures.
 
 The type-driven approach follows Alexis King's “Parse, don't validate”. Boundary functions preserve established facts in their return types. A successful check followed by returning the original unrestricted representation loses that information. Private fields, fallible constructors, and exhaustive matching carry the invariant into subsequent operations. [Parse, don't validate](https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/)
 
@@ -95,7 +95,7 @@ Keep transformations such as command parsing, record encoding, quota calculation
 
 Represent fallible operations with Result and typed error enums, implement Display and std::error::Error, and propagate failures with context. Preserve the distinction between a definite rejection and an uncertain outcome through every layer. Types constrain legal transitions, while runtime I/O results and integration tests establish that effects happened. Quotas, available disk space, and filesystem state change over time and require coordinated runtime checks.
 
-Review gates include cargo fmt, cargo check, and cargo clippy across all targets with unsafe forbidden and unwrap/expect denied except the owner's test-only unwrap allowance. Compile-fail tests check selected public construction and state-transition restrictions. Integration tests cover observable invariants and failure paths. Benchmark variants follow these safety rules as well. A speed advantage obtained by weakening safety or durability must be identified as a changed contract.
+Review gates include cargo fmt, cargo check, and cargo clippy across all targets with unsafe forbidden and unwrap/expect denied except the test-only unwrap allowance. Compile-fail tests check selected public construction and state-transition restrictions. Integration tests cover observable invariants and failure paths. Benchmark variants follow these safety rules as well. A speed advantage obtained by weakening safety or durability must be identified as a changed contract.
 
 ## Admission, batching, and failure results
 
@@ -225,7 +225,7 @@ Sweep load until latency grows or admission rejects work. Include sparse traffic
 
 A comparative result must state the workload, prediction, measured outcome, crossover point, and consequence for the decision. The chosen design may lose on low-load latency, memory, or implementation simplicity. If its intended advantage does not appear, revisit the decision. Numeric performance thresholds will be chosen after an initial baseline on the target machine and recorded before subsequent tuning comparisons.
 
-The deliverable for each decision is a runnable integration scenario, the alternative variant or controlled policy substitution, reproducible commands, and a short result table. Fault-injected demonstrations establish behavior under specified events. Subprocess kills establish process recovery. Power-loss claims require a persistence model or a crash-capable environment that can discard unsynced file and directory updates. No measurements have been performed yet.
+The deliverable for each decision is a runnable integration scenario, the alternative variant or controlled policy substitution, reproducible commands, and a short result table. Fault-injected demonstrations establish behavior under specified events. Subprocess kills establish process recovery. Power-loss claims require a persistence model or a crash-capable environment that can discard unsynced file and directory updates. Results and source revisions are in the [comparison record](comparison-matrix.md).
 
 ## Deferred extensions and references
 

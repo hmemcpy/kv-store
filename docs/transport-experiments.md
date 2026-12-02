@@ -1,6 +1,6 @@
 # Network and request boundary experiments
 
-> Historical guide. This experimental binary and its modes have been removed. Use the source at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9) for these commands; current server checks are in [validation.md](validation.md).
+> Commands apply to the experiment sources at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9), not current binaries. Current server checks are in [validation.md](validation.md).
 
 `kv-tokio-experiment` is an opt-in server for A15, S10, S11 and S12. Its modes run on the same listener, request limits, writer, tenant, fault hooks and storage files. The supported `kv-tokio-server` does not accept experiment flags. The control and alternatives below run in the same experimental executable so that benchmark pairs do not compare two different connection frameworks.
 
@@ -100,7 +100,7 @@ The [raw sweep](results/transport-6073dee/raw.tar.gz) and [per-case summary](res
 
 ## Representative reruns after the recovery fix
 
-The coordinator rebuilt the fault-enabled controls and no-fault release executable on server revision `66cc0b3d383eaf363d87e12bb8034ff2e39a841f`. Four representative cases repeated the correctness gate, eight short history gates and 32 alternating timed trials with restart checks. The benchmark source was the matched-driver archive `ad2171b27cd29ee03c9b7b1ea4bb6f7e2746d96bdb1490c1c04ba224f17502ff`; the coordinator also corrected the Python gate's S06/S07 weaker-contract classification. Release hashes were `ce5459b5d3681e74b46ffbc44b6cadae8053192dbc29d08bee14db77fb893cae` for the server and `8b6ccb0aacca7c86371da1ce7344a62c673dcc18b2f4bb5a262f9d46a6d0e526` for the driver.
+The fault-enabled controls and no-fault release executable used server revision `66cc0b3d383eaf363d87e12bb8034ff2e39a841f`. Four representative cases repeated the correctness gate, eight short history gates and 32 alternating timed trials with restart checks. The benchmark source was the matched-driver archive `ad2171b27cd29ee03c9b7b1ea4bb6f7e2746d96bdb1490c1c04ba224f17502ff`; the Python gate classified S06/S07 as weaker contracts. Release hashes were `ce5459b5d3681e74b46ffbc44b6cadae8053192dbc29d08bee14db77fb893cae` for the server and `8b6ccb0aacca7c86371da1ce7344a62c673dcc18b2f4bb5a262f9d46a6d0e526` for the driver.
 
 | Case | Baseline completed/s, median (range) | Alternative completed/s, median (range) | Decision |
 | --- | ---: | ---: | --- |
@@ -109,6 +109,6 @@ The coordinator rebuilt the fault-enabled controls and no-fault release executab
 | S11, 64 read-heavy clients | 140,827 (129,875–150,657) | 145,080 (124,868–148,091) | Keep the typed boundary. The earlier non-overlapping advantage for raw vectors did not repeat. |
 | S12, intentional quota refusal | 288 (264–298) | 293 (264–303) | Keep explicit errors. Both arms completed 14 SETs per trial; 2,986 replies were definite rejections only in the explicit arm. |
 
-All four expected correctness verdicts and every history/restart check passed. The coordinator independently checked alternating order, request accounting and percentile ordering. Of 416,192 offered operations, 392,304 succeeded, 11,944 were definite quota rejections and 11,944 were generic uncertain replies for the same quota condition. There were zero drops or transport errors. These are representative reruns, not a repeat of the entire 30-case sweep. Shared virtual hardware, short trials and CPU tick resolution limit precision; no exact crossover is established.
+All four expected correctness verdicts and every history/restart check passed. Independent checks covered alternating order, request accounting and percentile ordering. Of 416,192 offered operations, 392,304 succeeded, 11,944 were definite quota rejections and 11,944 were generic uncertain replies for the same quota condition. There were zero drops or transport errors. These are representative reruns, not a repeat of the entire 30-case sweep. Shared virtual hardware, short trials and CPU tick resolution limit precision; no exact crossover is established.
 
 Run `compare.py run --row ROW --cell CELL --server target/release/kv-tokio-experiment --source 66cc0b3d383eaf363d87e12bb8034ff2e39a841f` with the row-specific correctness binaries and a fresh output directory, as recorded in each `provenance.json` and `environment.txt`. Cell names are `pipeline-4-1`, `read-heavy-1048576`, `read-heavy-64` and `quota`. The [raw reruns](results/transport-66cc0b3/raw.tar.gz), SHA-256 `f1a1397454f7dcc1e8627393576600496c73ba16e751391bf66f110fc286af0a`, include those commands, full trial results and correctness evidence.

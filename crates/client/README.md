@@ -1,6 +1,6 @@
 # Client API and console
 
-`kv-client` is a standalone blocking TCP client. `kv-cli` is its line-oriented console, using clap for options and anyhow for error context. Neither depends on the server or validation crates; validation re-exports the client so its scenarios use the same implementation. The library retains `io::Result` and typed replies; server commands and durability are unchanged.
+`kv-client` is a standalone blocking TCP client. `kv-cli` is its line-oriented console, using clap for options and anyhow for error context. Neither depends on the server or validation crates; validation re-exports the client so its scenarios use the same implementation. The library returns `io::Result` and typed replies.
 
 ## Connect and issue commands
 
@@ -100,4 +100,4 @@ printf 'SET greeting "hello world"\nGET greeting\n' | \
   cargo run -q -p kv-client --bin kv-cli -- --addr 127.0.0.1:6379
 ```
 
-This first console uses the terminal's ordinary line input. Command history, completion, automatic reconnect, TLS/authentication and async client operations are not included.
+The console uses the terminal's ordinary line input. Command history, completion, automatic reconnect, TLS/authentication and async client operations are not included.

@@ -12,7 +12,7 @@ Numeric options for limits: `--max-connections`, `--max-key-bytes`, `--max-value
 
 For orderly shutdown, accept a line `shutdown` on stdin. EOF alone does not stop serving. Shutdown stops admission, wakes or times out blocked connections, drains accepted writes, and joins workers. Process kill is a separate test.
 
-`--metrics-file` is retired, along with benchmark counters and timers. Both servers reject it as an unknown option. Admission byte accounting and all limits remain; they are correctness state, not optional measurements.
+Neither server exports metrics. Both reject `--metrics-file` as an unknown option. Admission byte accounting enforces resource limits.
 
 ## Validation
 
@@ -20,4 +20,4 @@ For orderly shutdown, accept a line `shutdown` on stdin. EOF alone does not stop
 
 `tests/persistence-model` contains an independent stable-storage model and history checker. It checks required ordering, possible power-loss outcomes, and bad-order counterexamples. A model alone does not prove that the filesystem implementation follows it; integration checks and code review connect the two. [Current validation coverage](validation.md) states the remaining gaps.
 
-The old fault-control interface, experimental variants, and comparison harness remain in Git at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Historical guides and results describe those sources, not supported switches on current binaries.
+The experiment guides describe the fault-control interface, variants, and comparison harness at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Those switches are not supported by the current binaries.

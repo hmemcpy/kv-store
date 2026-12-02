@@ -67,8 +67,7 @@ pub fn lost_replies(binary: &Path) -> Result<()> {
     let cmd = set(b"retry", b"first");
     let call = history.begin(1, 1, cmd.clone());
     origin.send(&cmd.encode())?;
-    // Observe publication through another connection, but never read the
-    // originating reply. This checks discarded replies, not a pre-sync pause.
+    // The originating reply stays unread until the connection is dropped.
     let start = Instant::now();
     loop {
         if peer.get(b"retry")? == bulk(b"first") {
@@ -222,7 +221,6 @@ pub fn io_failures(binary: &Path) -> Result<()> {
     use std::{fs, os::unix::fs::PermissionsExt};
     let f = Fixture::new(binary, "file-size-limit")?;
     let wrapper = f._root.path().join("limited-server");
-    // Exercise a real partial write and EFBIG, not a server test hook.
     // Bash uses KiB for this limit; ignore SIGXFSZ so write returns the error.
     let executable = binary
         .to_str()

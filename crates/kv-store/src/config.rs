@@ -9,8 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Operational knobs. Defaults live in `parse`; validation keeps overrides
-/// consistent with the format and with each other. See docs/storage-format.md.
 #[derive(Clone)]
 pub struct Config {
     pub(crate) data_dir: PathBuf,

@@ -1,8 +1,8 @@
 # Final validation requires both implementation and executed evidence
 
-> Historical implementation checklist. Experimental sources and drivers were retired after the comparisons. To inspect them, use [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9); current gates and coverage are in [validation.md](validation.md).
+> Comparison checklist for the sources at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Current gates and coverage are in [validation.md](validation.md).
 
-The source of truth is `design.md`. The coordinator checks the combined source and reruns evidence, rather than accepting a child thread's completion claim. The comparison matrix will record every architecture and storage decision separately.
+Requirements are specified in [design.md](design.md). The [comparison matrix](comparison-matrix.md) records architecture and storage decisions with their validation results.
 
 ## Observable baseline guarantees
 

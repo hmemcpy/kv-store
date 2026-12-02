@@ -1,6 +1,6 @@
 # Engine comparison controls
 
-> Historical guide. These binaries and policies have been removed. Use the source at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9) for these commands; current server checks are in [validation.md](validation.md).
+> Commands apply to the experiment sources at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9), not the current binaries. Current server checks are in [validation.md](validation.md).
 
 `kv-experiment` runs one alternative at a time through real blocking TCP connections. Build it with `cargo build --locked -p kv-store --features experiments,fault-injection --bin kv-experiment`. For timing builds, use `--release` and omit `fault-injection`. Start it with `--experiment NAME --data-dir EMPTY_DIRECTORY`. The supported `kv-server` and `kv-tokio-server` refuse experimental flags even when built with all features.
 

@@ -1,14 +1,14 @@
 # Instrumentation overhead control
 
-> Historical measurements. Benchmark drivers were retired and remain at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Use the exact revisions and patch below for reproduction; these numbers do not measure the cleaned code.
+> Benchmark drivers are available at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Measurements apply to the exact revisions and patch below, not current binaries.
 
-**Removing observation counters and timers produced no repeatable speedup in these four closed-loop workloads.** Keep the current instrumentation for attribution. This result does not show zero overhead, bound its worst case, or predict deployment performance.
+**Removing observation counters and timers produced no repeatable speedup in these four closed-loop workloads.** This result does not show zero overhead, bound its worst case, or predict deployment performance.
 
 Both blocking servers used `66cc0b3d383eaf363d87e12bb8034ff2e39a841f`; the driver used `1490e47bd7f8df64f04e28d936d595c4ee007c59`. The isolated control patch removes observation atomics, high-water marks and measurement clocks. It preserves real in-flight byte accounting, quotas, deadlines, queues, locks, reference counts and storage syncs. Both timed binaries omit the metrics-file option, so this measures removal of recording work rather than just JSON output. The control is not a supported server mode.
 
 ## Method and results
 
-The control passed the Rust gates and all 20 common subprocess scenarios before timing. Each workload used eight alternating pairs, eight clients, seed 42, warmup and fresh data per trial. There were 64 measured trials and 840,192 successful operations per build, with zero rejections, unknown outcomes, generator drops or transport errors. Every short history gate and per-trial restart checkpoint passed. The coordinator checked patch applicability and its enforcement boundaries, then independently recomputed request counts, alternating order, percentile order and paired changes from the raw records.
+The control passed the Rust gates and all 20 common subprocess scenarios before timing. Each workload used eight alternating pairs, eight clients, seed 42, warmup and fresh data per trial. There were 64 measured trials and 840,192 successful operations per build, with zero rejections, unknown outcomes, generator drops or transport errors. Every short history gate and per-trial restart checkpoint passed. Independent checks covered patch applicability and preservation of enforcement, and recomputed request counts, alternating order, percentile order and paired changes from the raw records.
 
 Figures below are percentage changes with instrumentation removed: median paired change (minimum to maximum pair). Negative throughput is slower; negative CPU means fewer server CPU ticks for the same completed work. These observed ranges are not confidence intervals.
 

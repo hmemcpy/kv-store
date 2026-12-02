@@ -1,12 +1,10 @@
 # kv-store
 
-A small durable Rust key-value store with a separate read path, an append-only log, and online compaction. Start with the [server architecture walkthrough](docs/architecture.md), which maps the original assignment PDF to our choices and implementation. The [detailed design proposal](docs/design.md) preserves the earlier reasoning.
+A small durable Rust key-value store with a separate read path, an append-only log, and online compaction. The [server architecture](docs/architecture.md) explains the design and maps the assignment requirements to the implementation.
 
 The main path is the blocking server and client/console. `cargo build` builds only those two packages. Only operational code lives in `crates/`; maintained tests, the subprocess validator, and the independent persistence model live in root `tests/`.
 
-Experimental policies, fault hooks, and benchmark drivers have been removed. Their source remains in Git at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). The [comparison record](docs/comparison-matrix.md) preserves the earlier findings and measurement limits; these are historical evidence, not fresh measurements of the cleaned code. Their implications are explained inline in the walkthrough.
-
-Timing counters and the metrics exporter are also retired. Byte accounting, quotas, deadlines, allocation checks, and all durability ordering remain. No benchmark-only interface is needed to run the current tests.
+The [comparison record](docs/comparison-matrix.md) gives measurements, source revisions, and limitations. Experiment sources are available at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9); the current binaries have no experimental modes, fault controls, or metrics exporter.
 
 ## Contract
 
@@ -16,11 +14,12 @@ Disk durability assumes the local filesystem and device honor successful file an
 
 The dataset fits in RAM. Authentication, distribution, replication, and huge streamed values are outside the supported baseline. See the design for quotas, disk headroom, recovery, and compaction requirements.
 
-## Interview reading route
+## Documentation
 
-Use the [architecture walkthrough](docs/architecture.md) as the presentation: promise, owners, one SET, one GET, errors, recovery, compaction, and limits. Each section answers likely reviewer questions, with alternatives, measurements, and caveats beside the decision. It also includes source stops, PDF quotes, and a requirements-to-evidence table. Implementation helpers stay private; no trait layer is needed for a single storage implementation.
-
-The former Q&A is folded into that document; [expectations vs reality](docs/expectations-vs-reality.md) is now a topic index. Keep [validation coverage](docs/validation.md) for the exact limits of current checks. The demo below uses only the blocking server.
+- [Architecture](docs/architecture.md): contracts, ownership, request paths, recovery, compaction, and limits, with inline reviewer questions and assignment quotes.
+- [Expectations vs reality](docs/expectations-vs-reality.md): questions indexed by design topic.
+- [Design specification](docs/design.md): invariants and comparative validation plan.
+- [Validation coverage](docs/validation.md): checks and their limits.
 
 ## Build and validate
 
@@ -30,7 +29,7 @@ GitHub hosts the repository only; there is no CI or GitHub Actions compute. Run 
 bash scripts/check.sh
 ```
 
-This runs compiler, formatting, lint, unit/integration and compile-fail tests, 19 subprocess scenarios against each server, and rejection of removed experiment, fault-control, and metrics flags. It explicitly uses the whole workspace, including the optional transport. No experimental binary or historical checkout is required. See [validation coverage and limits](docs/validation.md): real process and filesystem failures replace some, but not all, precise fault-hook checks. Process kills and the persistence model do not certify physical power-loss behavior.
+This runs compiler, formatting, lint, unit/integration and compile-fail tests, 19 subprocess scenarios against each server, and rejection of unsupported experiment, fault-control, and metrics flags. It uses the whole workspace, including the optional transport. No experimental binary or historical checkout is required. See [validation coverage and limits](docs/validation.md). Process kills and the persistence model do not certify physical power-loss behavior.
 
 ## End-to-end demo (blocking server)
 
@@ -69,9 +68,9 @@ To check persistence, type `shutdown` in the server terminal, then rerun the sam
 The common process interface is documented in [docs/interfaces.md](docs/interfaces.md). Neither server has fault controls or experimental modes. Killing a process leaves the OS cache intact; the separate persistence model checks possible stable-storage outcomes, not the behavior of a physical device.
 
 <details>
-<summary>Optional Tokio transport (outside the walkthrough and default build)</summary>
+<summary>Optional Tokio transport (outside the default build)</summary>
 
-The retained `kv-tokio-server` package changes only connection scheduling. Its small [entry point](crates/tokio-server/src/main.rs) delegates to a private [transport module](crates/tokio-server/src/transport.rs). It uses the same configuration, decoder, byte accounting, writer, recovery, and compactor. Recovery and writer shutdown run outside the async runtime; file synchronization stays on dedicated threads.
+The `kv-tokio-server` package changes only connection scheduling. Its [entry point](crates/tokio-server/src/main.rs) delegates to a private [transport module](crates/tokio-server/src/transport.rs). It uses the same configuration, decoder, byte accounting, writer, recovery, and compactor. Recovery and writer shutdown run outside the async runtime; file synchronization stays on dedicated threads.
 
 Build it explicitly with `cargo build --locked -p kv-tokio-server`. It accepts the same server options. `scripts/check.sh` always validates both transports, even though ordinary `cargo build` omits Tokio. The blocking server remains the demo path.
 

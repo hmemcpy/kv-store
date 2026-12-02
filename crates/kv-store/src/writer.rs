@@ -74,8 +74,6 @@ struct Prepared {
     result: ReplyTo,
 }
 
-/// Single owner of append order, quota decisions, and manifest installation.
-/// SET commits in this order: plan → append → sync → publish → reply.
 pub(crate) struct Writer {
     dir: Arc<Directory>,
     config: Arc<Config>,
@@ -142,7 +140,6 @@ impl Writer {
             self.maybe_compact();
             let first = match pending.take() {
                 Some(job) => job,
-                // Poll completed compaction while idle; never delay a queued SET.
                 None => match rx.recv_timeout(Duration::from_millis(10)) {
                     Ok(job) => job,
                     Err(RecvTimeoutError::Timeout) => continue,
@@ -156,7 +153,6 @@ impl Writer {
     }
 
     fn receipt(&self, tx: ReplyTo, result: Result<(), WriteError>) {
-        // A disconnected client does not cancel an admitted SET.
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx(result))).is_err() {
             eprintln!("SET completion callback panicked");
         }
@@ -372,7 +368,7 @@ impl Writer {
         let append = {
             let mut out = BufWriter::with_capacity(64 << 10, self.active.append_handle());
             let result = encode(&mut out, tenant, jobs).and_then(|()| out.flush());
-            // Do not let Drop retry a failed flush after an uncertain write.
+            // BufWriter::drop would retry buffered writes after a failed flush.
             let _ = out.into_parts();
             result
         };

@@ -47,4 +47,4 @@ The segment target is checked between batches, so a single batch in a fresh segm
 
 Neither server supports fault controls or experimental modes. Append and sync errors disable later writes. A failure while installing a manifest after rename stops writes and keeps both potentially referenced sets of files; only successful recovery can clean them up. See [validation coverage](validation.md) for checks of these guarantees and their limits.
 
-Benchmark counters, timers, and `--metrics-file` have been removed. Historical results retain their original definitions and source revisions. The byte counters used to enforce admission, logical quotas, and disk headroom remain unchanged in purpose.
+Neither server exports metrics. Byte counters enforce admission, logical quotas, and disk headroom. Benchmark results apply to their recorded source revisions and counter definitions.

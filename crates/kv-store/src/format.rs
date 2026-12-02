@@ -36,8 +36,6 @@ pub(crate) struct Manifest {
     pub(crate) sealed: Vec<Sealed>,
 }
 
-// The decoder checks lengths and all checksums defined by the file's format.
-// Neither an admitted SET nor an incomplete tail is a decoded record.
 pub(crate) struct VerifiedRecord(TenantId, Key, Value, usize);
 
 impl VerifiedRecord {

@@ -4,8 +4,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 
-/// Owns an in-flight byte charge until dropped. Requests, queued writes, and
-/// read replies share one counter; this is admission control, not telemetry.
+/// Holds a charge against the shared in-flight byte budget until dropped.
 pub struct Reservation {
     budget: Arc<AtomicU64>,
     limit: u64,
