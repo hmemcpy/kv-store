@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo fmt --all -- --check
+cargo check --locked --workspace --all-targets --all-features
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+cargo test --locked --workspace --no-default-features
+cargo build --locked -p kv-store -p kv-tokio-server --features fault-injection
+cargo run --locked -p kv-validation --bin kv-validate -- --server "$PWD/target/debug/kv-server"
+cargo run --locked -p kv-validation --bin kv-validate -- --server "$PWD/target/debug/kv-tokio-server"
+cargo build --locked -p kv-store -p kv-tokio-server --no-default-features
+for binary in kv-server kv-tokio-server; do
+  if output=$("target/debug/$binary" --data-dir unused-data-dir --control-dir unused-controls 2>&1); then
+    echo "$binary unexpectedly accepted fault controls in a normal build" >&2
+    exit 1
+  fi
+  grep -Fq -- '--control-dir requires fault-injection' <<< "$output"
+done
+mkdir -p .amp/in/orb-backup
+cargo run --locked -p kv-bench -- \
+  --output ".amp/in/orb-backup/ci-bench-$(date +%s)-$$" --profile debug \
+  --variant blocking "$PWD/target/debug/kv-server" "$(git rev-parse HEAD)" sync-before-ok \
+  --variant tokio "$PWD/target/debug/kv-tokio-server" "$(git rev-parse HEAD)" sync-before-ok \
+  --clients 2 --ops 32 --warmup 0 --trials 2 --seed 42

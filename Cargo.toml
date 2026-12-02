@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/kv-store", "crates/validation", "crates/persistence-model"]
+members = [
+    "crates/kv-store",
+    "crates/validation",
+    "crates/persistence-model",
+    "crates/bench",
+    "crates/tokio-server",
+]
 resolver = "2"
 
 [workspace.package]

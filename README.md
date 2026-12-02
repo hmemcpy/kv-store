@@ -2,7 +2,7 @@
 
 A small durable Rust key-value store with a separate read path, an append-only log, and online compaction. This is an implementation of the specification in [docs/design.md](docs/design.md).
 
-**Implementation and validation are in progress.** The initial repository contains the design, shared interfaces, and build setup. Do not treat its existence or an individual passing check as completion of the specification.
+**The blocking and Tokio servers are implemented and pass the baseline checks. Comparative validation is still in progress.** Both TCP layers share the same parser, admission rules, writer, log, recovery, and compactor. The [comparison record](docs/comparison-matrix.md) keeps the remaining experiments explicit; passing the baseline suite does not complete that record.
 
 ## Contract
 
@@ -20,6 +20,16 @@ Install Rust 1.91.1 with rustfmt and Clippy, or run `bash .agents/setup` in a fr
 bash scripts/check.sh
 ```
 
-This command must pass compiler, formatting, lint, test, and real subprocess checks. The comparative experiments and recorded results are additional acceptance requirements; this command alone does not establish that every design decision has been validated.
+This runs compiler, formatting, lint, unit and compile-fail tests, all 20 subprocess scenarios against each TCP layer, rejection of fault controls in normal builds, and a small paired benchmark-driver check. The small benchmark run is a functionality check, not performance evidence.
+
+Run either server with a new empty data directory:
+
+```sh
+cargo run --release -p kv-store -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1
+# Or use the same storage engine with Tokio connections:
+cargo run --release -p kv-tokio-server -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1
+```
+
+Run only one owner of a data directory. Type `shutdown` on the server's stdin for orderly draining. The server prints its bound address after durable initialization and recovery. See [storage format and options](docs/storage-format.md), [subprocess validation](docs/validation.md), and [benchmark method](docs/benchmarks.md).
 
 The common process interface and opt-in fault controls are documented in [docs/interfaces.md](docs/interfaces.md). Fault controls must never be enabled in the normal server binary. Killing a process leaves the OS cache intact, so power-loss claims require the separate persistence model or a crash-capable storage environment.
