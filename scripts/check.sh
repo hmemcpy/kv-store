@@ -4,11 +4,19 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo fmt --all -- --check
 cargo check --locked --workspace --all-targets --all-features
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
 cargo test --locked --workspace --all-features
 cargo test --locked --workspace --no-default-features
-cargo build --locked -p kv-store -p kv-tokio-server --features fault-injection
+cargo build --locked -p kv-store -p kv-tokio-server --all-features
 cargo run --locked -p kv-validation --bin kv-validate -- --server "$PWD/target/debug/kv-server"
 cargo run --locked -p kv-validation --bin kv-validate -- --server "$PWD/target/debug/kv-tokio-server"
+for binary in kv-server kv-tokio-server; do
+  if output=$("target/debug/$binary" --data-dir unused-data-dir --experiment publish-before-sync 2>&1); then
+    echo "$binary unexpectedly accepted an experimental storage policy" >&2
+    exit 1
+  fi
+  grep -Fq -- 'unknown option: --experiment' <<< "$output"
+done
 cargo build --locked -p kv-store -p kv-tokio-server --no-default-features
 for binary in kv-server kv-tokio-server; do
   if output=$("target/debug/$binary" --data-dir unused-data-dir --control-dir unused-controls 2>&1); then
