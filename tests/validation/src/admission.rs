@@ -171,7 +171,7 @@ pub fn configuration(binary: &Path) -> Result<()> {
         ["--io-timeout-ms", "0"],
         ["--bind", "0.0.0.0:0"],
         ["--tenant", "not-a-number"],
-        ["--segment-bytes", "184467440737095516160"],
+        ["--inflight-bytes", "184467440737095516160"],
         ["--not-a-server-option", "1"],
         ["--experiment", "baseline"],
         ["--control-dir", "unused-controls"],
@@ -268,63 +268,6 @@ pub fn quota_order(binary: &Path) -> Result<()> {
         ] {
             equal("quota outcome after restart", check.get(key)?, value)?;
         }
-        server.shutdown()?;
-    }
-    Ok(())
-}
-
-pub fn disk_budget(binary: &Path) -> Result<()> {
-    let f = Fixture::new(binary, "disk-budget")?;
-    let args = [
-        "--max-key-bytes",
-        "8",
-        "--max-value-bytes",
-        "128",
-        "--segment-bytes",
-        "1024",
-        "--disk-budget-bytes",
-        "2048",
-    ];
-    let server = f.start(&args)?;
-    let mut client = server.connect()?;
-    let mut last = None;
-    for i in 0..64 {
-        let value = vec![i; 120];
-        match client.set(b"hot", &value)? {
-            Reply::Ok => last = Some(value),
-            reply => {
-                error(
-                    "encoded overwrites exhaust disk budget",
-                    reply,
-                    "DISK_LIMIT",
-                )?;
-                break;
-            }
-        }
-        if i == 63 {
-            return Err("disk budget did not reject sustained overwrites".into());
-        }
-    }
-    let last = last.ok_or("disk budget refused even the first write")?;
-    equal(
-        "disk rejection did not publish",
-        client.get(b"hot")?,
-        bulk(&last),
-    )?;
-    server.shutdown()?;
-    for _ in 0..2 {
-        let server = f.start(&args)?;
-        let mut client = server.connect()?;
-        error(
-            "restart does not reclaim log space",
-            client.set(b"hot", &[255; 120])?,
-            "DISK_LIMIT",
-        )?;
-        equal(
-            "definite rejection did not log or publish",
-            client.get(b"hot")?,
-            bulk(&last),
-        )?;
         server.shutdown()?;
     }
     Ok(())

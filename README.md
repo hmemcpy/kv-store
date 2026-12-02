@@ -1,6 +1,6 @@
 # kv-store
 
-A small durable Rust key-value store with a separate read path and a segmented append-only log. The [server architecture](docs/architecture.md) explains the design and maps the assignment requirements to the implementation.
+A small durable Rust key-value store with a separate read path and one append-only file. The [server architecture](docs/architecture.md) explains the design and maps the assignment requirements to the implementation.
 
 The main path is the blocking server and client/console. `cargo build` builds only those two packages. Only operational code lives in `crates/`; maintained tests, the subprocess validator, and the independent persistence model live in root `tests/`.
 
@@ -10,9 +10,9 @@ The architecture's **alternatives considered** Q&A records measured tradeoffs an
 
 The server accepts the binary-safe RESP2 `GET key` and `SET key value` subset on trusted loopback connections. Empty keys and values are valid. A successful SET means its log record was synced and the map updated. A later overwrite may already have replaced it when the reply arrives. Missing is distinct from an empty value.
 
-Disk durability assumes the local filesystem and device honor successful file and directory synchronization. A timeout or lost reply can mean an unknown outcome; retrying is another unconditional write. Corruption is not silently repaired. Only an incomplete active tail is repairable under the stated crash model.
+Disk durability assumes the local filesystem and device honor successful file and directory synchronization. A timeout or lost reply can mean an unknown outcome; retrying is another unconditional write. Checksum failures stop startup. Only an incomplete final record is repairable under the stated crash model; deletion of whole records cannot be detected.
 
-The dataset fits in RAM. Compaction is deliberately omitted: overwrites consume log space, SETs that exceed the disk budget are rejected, and restart does not reclaim obsolete records. GET remains available at the disk limit. [Offline compaction](docs/architecture.md#7-compaction) is a proposed extension, not an available command. Authentication, distribution, replication, and huge streamed values are also outside the supported baseline.
+The dataset fits in RAM. `append.log` grows without a configured cap; overwrites retain history, and restart does not reclaim it. There is no compaction, rollover, versioning, or backward compatibility. Use a fresh data directory, not files from another layout. Physical write or sync failure disables writes; GET continues from the published map. [Offline compaction and rollover](docs/architecture.md#7-compaction) are proposed extensions, not available commands. Authentication, distribution, replication, and huge streamed values are also outside the supported baseline.
 
 ## Documentation
 
@@ -29,7 +29,7 @@ GitHub hosts the repository only; there is no CI or GitHub Actions compute. Run 
 bash scripts/check.sh
 ```
 
-This runs compiler, formatting, lint, unit/integration and compile-fail tests, 17 subprocess scenarios against each server, and rejection of unsupported experiment, fault-control, metrics, and compaction flags. It uses the whole workspace, including the optional transport. No experimental binary or historical checkout is required. See [validation coverage and limits](docs/validation.md). Process kills and the persistence model do not certify physical power-loss behavior.
+This runs compiler, formatting, lint, unit/integration and compile-fail tests, 16 subprocess scenarios against each server, and rejection of unsupported experiment, fault-control, and metrics flags. It uses the whole workspace, including the optional transport. No experimental binary or historical checkout is required. See [validation coverage and limits](docs/validation.md). Process kills and the persistence model do not certify physical power-loss behavior.
 
 ## End-to-end demo (blocking server)
 

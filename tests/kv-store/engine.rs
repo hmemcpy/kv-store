@@ -48,18 +48,18 @@ fn config(path: &Path, extra: &[&str]) -> Result<Config> {
 }
 
 #[test]
-fn existing_lock_without_manifest_is_not_an_empty_directory() -> Result<()> {
+fn existing_lock_without_log_is_not_an_empty_directory() -> Result<()> {
     let stale = DataDir::new()?;
     fs::File::create(stale.0.join("LOCK"))?;
     let Err(error) = Engine::start(config(&stale.0, &[])?) else {
-        panic!("a pre-existing LOCK must not initialize a store without a manifest");
+        panic!("a pre-existing LOCK must not initialize a store without a log");
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert!(!stale.0.join("MANIFEST").exists());
+    assert!(!stale.0.join("append.log").exists());
 
     let empty = DataDir::new()?;
     let engine = Engine::start(config(&empty.0, &[])?)?;
-    assert!(empty.0.join("MANIFEST").is_file());
+    assert!(empty.0.join("append.log").is_file());
     assert!(Engine::start(config(&empty.0, &[])?).is_err());
     engine.stop()?;
     Engine::start(config(&empty.0, &[])?)?.stop()?;
@@ -146,10 +146,6 @@ fn shutdown_drains_accepted_writes_with_bounded_batches() -> Result<()> {
             "39",
             "--batch-bytes",
             "64",
-            // A v1 segment header is 24 bytes. This target forces each batch
-            // into its own segment.
-            "--segment-bytes",
-            "24",
         ],
     )?)?;
     let store = engine.store();
@@ -176,14 +172,11 @@ fn shutdown_drains_accepted_writes_with_bounded_batches() -> Result<()> {
         rx.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
     ));
-    let mut largest_segment = 0;
-    for entry in fs::read_dir(&data.0)? {
-        let entry = entry?;
-        if entry.path().extension().is_some_and(|ext| ext == "aof") {
-            largest_segment = largest_segment.max(entry.metadata()?.len());
-        }
-    }
-    assert_eq!(largest_segment, 24 + 64);
+    let encoded: usize = values.iter().map(|value| 24 + 1 + value.len()).sum();
+    assert_eq!(
+        fs::metadata(data.0.join("append.log"))?.len(),
+        encoded as u64
+    );
     let mut reservation = store.reserve();
     reservation.add(1)?;
     assert_eq!(

@@ -1,7 +1,4 @@
-use crate::{
-    MAX_KEY, MAX_VALUE, TenantId,
-    format::{RECORD_OVERHEAD, SEGMENT_HEADER},
-};
+use crate::{MAX_KEY, MAX_VALUE, TenantId, format::RECORD_OVERHEAD};
 use std::{
     io,
     net::SocketAddr,
@@ -24,9 +21,7 @@ pub struct Config {
     pub(crate) inflight: u64,
     pub(crate) tenant_quota: usize,
     pub(crate) node_quota: usize,
-    pub(crate) disk: u64,
     pub(crate) batch: usize,
-    pub(crate) segment: u64,
     pub(crate) timeout: Duration,
 }
 
@@ -85,9 +80,7 @@ impl Config {
             inflight: opt!("--inflight-bytes", 64 << 20),
             tenant_quota: opt!("--tenant-quota-bytes", 512 << 20),
             node_quota: opt!("--node-quota-bytes", 512 << 20),
-            disk: opt!("--disk-budget-bytes", 8 << 30),
             batch: opt!("--batch-bytes", 4 << 20),
-            segment: opt!("--segment-bytes", 64 << 20),
             timeout: Duration::from_millis(opt!("--io-timeout-ms", 5000)),
         };
         if let Some(name) = found.keys().next() {
@@ -111,9 +104,6 @@ impl Config {
             return Err(bad_arg(
                 "invalid connection, queue, request, in-flight, or time limit",
             ));
-        }
-        if config.segment < SEGMENT_HEADER as u64 || config.disk < SEGMENT_HEADER as u64 {
-            return Err(bad_arg("segment and disk limits must fit a segment header"));
         }
         if config.batch
             < RECORD_OVERHEAD

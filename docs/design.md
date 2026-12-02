@@ -8,9 +8,9 @@ The single-node store exposes GET and SET. Explicit concurrency and recovery gua
 
 The server runs on one machine and binds to loopback. All local clients are trusted and share one configured, stable tenant ID. Internally, a tenant registry maps IDs to stores, and persisted records contain that ID. Multiple authenticated tenants and distribution are future extensions. The live dataset fits in RAM. Keys and values are byte sequences.
 
-The baseline uses Rust's standard library, blocking TCP connections, and a dedicated writer thread. Compaction is omitted: overwritten records consume disk budget until writes must be refused. The optional Tokio connection layer uses the same writer and guarantees and is outside the default build. Numeric limits below are starting assumptions; the [resource-limit Q&A](architecture.md#8-resource-limits) gives measurements and their limits.
+The baseline uses Rust's standard library, blocking TCP connections, and a dedicated writer thread. One append file grows without a configured cap. Rollover and compaction are omitted. The optional Tokio connection layer uses the same writer and guarantees and is outside the default build. Numeric limits below are starting assumptions; the [resource-limit Q&A](architecture.md#8-resource-limits) gives measurements and their limits.
 
-The durability promise assumes a local filesystem and storage device that honor successful file and directory synchronization. Later storage damage is a separate failure mode. Checksums detect accidental corruption with finite probability.
+Durability means persistence across restart or crash: a SET acknowledged with OK must survive, unless superseded by a later write. The promise assumes a local filesystem and storage device that honor successful file and directory synchronization. Later storage damage is a separate failure mode. Checksums detect accidental byte corruption with finite probability, not deletion or reordering of whole records.
 
 ## API and guarantees
 
@@ -20,26 +20,15 @@ Each operation has a single visibility point. GET observes the map while holding
 
 Requests execute in order on each connection. A connection waits for its SET result before executing its next command. Other connections can read committed values during disk synchronization.
 
-Two writes to the same key in one batch can both succeed. Applying them under one tenant write lock can hide the intermediate value from readers. Initially, replay and publication retain their accepted order. Coalescing redundant map assignments is an optional optimization.
+Two writes to the same key in one batch can both succeed. Applying them under one tenant write lock can hide the intermediate value from readers. Replay and publication retain their accepted order.
 
 A batch shares a synchronization operation. Each SET retains its own guarantee. An unacknowledged batch can leave a recoverable prefix after a crash.
 
 ## Components and ownership
 
-```mermaid
-flowchart LR
-  Clients --> Listener[Loopback listener]
-  Listener --> Connections[Bounded connection threads]
-  Connections -->|GET| Maps[Tenant maps with read/write locks]
-  Connections -->|SET| Queue[Bounded write queue]
-  Queue --> Writer[Single writer thread]
-  Writer -->|append and sync| AOF[Active AOF segment]
-  Writer -->|publish| Maps
-  Writer -->|result| Connections
-  Writer --> Manifest[Manifest installation]
-```
+Connection workers send SET jobs to a bounded queue and read directly from tenant maps for GET. One writer consumes the queue, appends records to `append.log`, syncs it, publishes map updates, and completes the jobs.
 
-A tenant map is a heap-allocated HashMap behind an RwLock, shared through Arc. GET clones an Arc to immutable value bytes and releases the lock before socket output. The writer exclusively owns the active log handle and is the only normal-operation mutator of tenant maps. The listener acquires a connection slot before creating a thread.
+A tenant map is a heap-allocated HashMap behind an RwLock, shared through Arc. GET clones an Arc to immutable value bytes and releases the lock before socket output. The writer exclusively owns the append handle and is the only normal-operation mutator of tenant maps. The listener acquires a connection slot before creating a thread.
 
 The writer queue uses a bounded multi-producer, single-consumer channel. Each job carries a typed command, its tenant handle, resource reservations, and a reply channel. A dropped reply receiver does not cancel an accepted write. The writer continues its normal durability sequence.
 
@@ -78,18 +67,17 @@ The type-driven approach follows Alexis King's “Parse, don't validate”. Boun
 | Invariant | Rust representation and responsibility |
 |---|---|
 | Command arguments match the operation | An enum with Get containing a Key and Set containing a Key and Value. Each variant owns exactly its required fields. |
-| Identifiers cannot be confused | Distinct TenantId, SegmentId, and ManifestGeneration newtypes. |
+| Tenant identity is explicit | A TenantId newtype in maps and records. |
 | Input satisfies structural bounds | Key and Value have private fields and checked construction. Empty byte strings remain valid. Policy-dependent admission stays explicit. |
 | A batch contains work | A batch owns its first job plus remaining jobs, giving direct access to the first job without optional extraction. |
-| A manifest has exactly one active segment | A required active field and an ordered sealed collection. Parsing checks uniqueness and supported format versions. |
-| A segment permits the appropriate operations | Active and sealed segment types expose append and replay capabilities respectively. Sealing consumes active ownership. |
+| Only the writer appends | The recovered append handle moves into the writer. |
 | A resource reservation is released once | An owned, non-Clone reservation moves with the job and releases its charge through Drop. Explicit transfer handles committed storage accounting. |
 | Acknowledgement follows the required operations | Private completion types are created by the successful sync/publication path. Rejected and outcome-unknown errors are separate enum variants. |
 | Missing differs from an empty value | Option<Value> for lookup, with Some containing an empty value allowed. |
 
 Use ownership and borrowing to express resource lifetimes. Move a SET's owned bytes into its job and eventually into storage. Borrow slices for encoding and lookup. Clone Arc handles where a reader must outlive the map lock. Hold lock guards in short lexical scopes. Keep filesystem and socket operations outside map locks. Prefer safe standard-library synchronization over custom atomic pointer or memory-reclamation implementations.
 
-Keep transformations such as command parsing, record encoding, quota calculations, and manifest construction pure where practical. Keep network and disk effects in their owning modules. Introduce traits only where the supported implementation needs substitution. Use ordinary structs, enums, methods, iterators, and explicit loops as appropriate, with abstractions proportional to the invariant they enforce.
+Keep transformations such as command parsing, record encoding, and quota calculations pure where practical. Keep network and disk effects in their owning modules. Introduce traits only where the supported implementation needs substitution. Use ordinary structs, enums, methods, iterators, and explicit loops as appropriate, with abstractions proportional to the invariant they enforce.
 
 Represent fallible operations with Result and typed error enums, implement Display and std::error::Error, and propagate failures with context. Preserve the distinction between a definite rejection and an uncertain outcome through every layer. Types constrain legal transitions, while runtime I/O results and integration tests establish that effects happened. Quotas, available disk space, and filesystem state change over time and require coordinated runtime checks.
 
@@ -109,7 +97,6 @@ Opportunistic batching starts with one queued SET, drains already waiting jobs u
 | Invalid or oversized request | ERR INVALID_REQUEST / TOO_LARGE | Rejected before logging |
 | Memory or data quota exceeded | ERR QUOTA_EXCEEDED | Rejected before logging |
 | Temporary admission capacity exhausted | ERR BUSY | Rejected before logging |
-| Disk budget exhausted | ERR DISK_LIMIT | Rejected before logging |
 | Writes already disabled | ERR WRITES_UNAVAILABLE | This attempt was never logged |
 | Append or sync result uncertain | ERR OUTCOME_UNKNOWN | May survive recovery |
 
@@ -119,42 +106,33 @@ A timeout or lost reply is an unknown outcome. Retrying is another unconditional
 
 ## AOF and recovery
 
-Each segment begins with a checksummed file header containing magic bytes, format version, and segment identity. All records in a segment use that version. One SET record contains a fixed-size header with tenant ID and key/value lengths, followed by key and value bytes and a record checksum.
+`append.log` contains consecutive SET records with no file header or version. A record contains a fixed-size header with tenant ID and key/value lengths, followed by key and value bytes and a record checksum. The log grows with every accepted append, including overwrites.
 
-There are two checksums per record. A header checksum protects the lengths before recovery trusts them. A record checksum covers header and payload. CRC32C is the proposed algorithm. Integers have explicit widths and byte order. Neither native Rust layout nor pointer values are persisted.
+There are two CRC32C checksums per record. A header checksum protects the lengths before recovery trusts them. A record checksum covers header and payload. Integers have explicit widths and byte order. Neither native Rust layout nor pointer values are persisted.
 
-Recovery verifies the manifest, opens exactly its files, and replays records in order. Checksums and format bounds are validated before constructing replayable records. Historical format limits must remain readable even if current admission limits are lowered. If recovered data exceeds a new quota, retain it and reject growth until usage is acceptable.
+Recovery opens only `append.log` and replays records in order. Checksums and format bounds are validated before constructing replayable records. Changing admission settings does not discard stored data. If recovered data exceeds a new quota, retain it and reject growth until usage is acceptable. Unrelated files are left untouched.
 
-A valid active segment can end in an incomplete final record. Truncate that tail to the last valid boundary and sync the truncation before appending. A complete header or record with a checksum failure stops recovery. Sealed segments must match the byte lengths recorded in the manifest and contain only complete records. This detects truncation even when it happens exactly at a record boundary.
+A log can end in an incomplete final record. Truncate that tail to the last valid boundary and sync before appending or serving. A complete header or record with a checksum failure stops recovery. Sync the recovered log even without truncation: complete records may still be in the OS cache after a process crash.
 
-A short active tail can also result from later damage. Automatic repair relies on the stated crash model. Successful synchronization is assumed to preserve acknowledged bytes. The file alone cannot prove that an arbitrary truncation removed only unacknowledged data.
+A short tail can also result from later damage. Automatic repair relies on the stated crash model. Successful synchronization is assumed to preserve acknowledged bytes. There is no separate saved length: the file cannot prove that an arbitrary truncation removed only unacknowledged data or detect deletion of whole final records.
 
-New binaries retain decoders for supported older versions. Unknown versions stop startup. A format upgrade can rewrite recovered state into the new format and durably switch the manifest. Downgrades require explicit compatibility support. Restoring an old backup would discard subsequent writes.
+There is one decoder and no format identification, backward compatibility, versioning, or automatic migration. Future changes require an explicit conversion plan. See the [architecture Q&A](architecture.md#6-recovery).
 
-## Manifest and rotation
+## Initialization and log growth
 
-The checksummed manifest contains its format version, generation, an ordered list of sealed segment identities and exact lengths, and one active segment identity. Filenames are unique and never reused. Exactly one coordinator, the writer, installs manifests.
+Fresh initialization requires an empty directory. A lock created by this startup is allowed; a pre-existing `LOCK` without a log is an error. Create the log without replacing an existing file, sync it, and sync its directory before serving. Sync a newly created data directory's parent as well. Interrupted initialization may require manual inspection. Recovery never silently substitutes an empty log for a missing one.
 
-To rotate, finish and sync the current batch, create the next active segment, sync its header, and sync its directory entry. Write a temporary manifest, sync it, atomically rename it over the current manifest, and sync the directory. Only then append to the new segment. An uncertain directory-sync result pauses writes and retains all potentially referenced files.
-
-| Crash boundary | Recovery |
-|---|---|
-| Before rotation manifest replacement | Old manifest, new unlisted segment ignored |
-| Rotation rename before directory sync | Either manifest, with identical data because new segment is still empty |
-
-Startup cleanup considers only recognizable unreferenced files in the owned data directory after validating the manifest. A missing manifest in an existing data directory is an error. Fresh initialization is permitted only for a new empty directory and durably installs the first segment and manifest before serving.
-
-Compaction is not implemented. Charge encoded append bytes even for same-sized overwrites and reject writes that exceed the disk budget before append. Reads remain available. Restart does not reclaim old records. Existing compacted files remain readable. An [offline maintenance extension](architecture.md#7-compaction) would write and sync replacement files, durably install a new manifest, then delete obsolete files; it would require space for both file sets and separate interruption tests.
+Compaction, rollover, manifests, and disk-budget accounting are omitted. Growth is unbounded by the application, but limited by filesystem capacity and maximum file size. Write or sync failures disable writes and return an uncertain outcome for the attempted batch. Restart does not reclaim history. [Future maintenance](architecture.md#7-compaction) describes offline replacement and rollover without implementing them.
 
 ## Verification and performance
 
-Maintained integration tests run the server as a subprocess with a temporary data directory and real loopback clients. They cover protocol handling, admission, ordering, restart, corruption, process termination, partial append failure, rotation, and disk-budget refusal across restarts. Both transports share the same checks. See [validation coverage](validation.md) for the exact scenarios and limitations.
+Maintained integration tests run the server as a subprocess with a temporary data directory and real loopback clients. They cover protocol handling, admission, ordering, restart, corruption, process termination, partial append failure, and retained append history across restarts. Both transports share the same checks. See [validation coverage](validation.md) for the exact scenarios and limitations.
 
-Verify every acknowledged write after restart, allowing later overwrites. Verify incomplete active tails, corrupted lengths, payload corruption, truncated sealed files, missing files, and unsupported versions. Repeat restart after tail repair and disk exhaustion. Fixtures verify that existing compacted layouts replay in manifest order, not numeric filename order.
+Verify acknowledged writes after restart, allowing later overwrites. Check every incomplete tail length in a fixture record, corrupted lengths, payload corruption, and missing logs. Repeat restart after tail repair and a physical partial-write failure. Fixtures verify that later overwrites win, other tenants survive replay, and unrelated files are neither replayed nor deleted.
 
 Exercise binary payloads, empty keys and values, split delimiters, pipelining, limits, BUSY, quota rejection, lost replies, and a second process attempting to use the data directory. Current binaries have no fault hooks; deterministic sync/publication pauses and injected sync failures belong to the source-pinned comparison suite, not current subprocess coverage.
 
-Killing a process leaves the OS page cache intact. Power-loss testing must separately model which file contents and directory changes became durable, including both possible manifest outcomes before directory synchronization.
+Killing a process leaves the OS page cache intact. The independent persistence model separates issued and stable bytes, durable file creation, and truncation before a new append. It does not certify actual power-loss recovery on a storage device.
 
 Expected write limits are synchronization latency and disk bandwidth. Large batches can increase publication lock time. Checksumming, hashing, allocation, and byte copies may become visible for large payloads. Performance results are historical measurements, not current acceptance thresholds or hardware capacity guarantees.
 

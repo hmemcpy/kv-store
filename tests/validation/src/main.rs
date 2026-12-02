@@ -18,7 +18,6 @@ const SCENARIOS: &[Scenario] = &[
     ("slow-reader", storage::slow_reader),
     ("inflight-limit", admission::inflight_limit),
     ("quota-order", admission::quota_order),
-    ("disk-budget", admission::disk_budget),
     ("visibility-and-session-order", durability::visibility),
     ("lost-replies", durability::lost_replies),
     ("ownership", durability::ownership),
@@ -26,8 +25,8 @@ const SCENARIOS: &[Scenario] = &[
     ("io-failures", durability::io_failures),
     ("graceful-shutdown", durability::graceful_shutdown),
     ("corruption-and-truncation", storage::corruption),
-    ("historical-format-and-lowered-limits", storage::historical),
-    ("rotation", storage::rotation),
+    ("recovery-and-limits", storage::recovery_limits),
+    ("append-history", storage::append_history),
 ];
 
 struct Fixture<'a> {

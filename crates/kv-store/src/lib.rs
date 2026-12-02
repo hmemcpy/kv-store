@@ -43,7 +43,6 @@ pub enum Rejection {
     TooLarge,
     QuotaExceeded,
     Busy,
-    DiskLimit,
     WritesUnavailable,
 }
 
@@ -60,7 +59,6 @@ impl Rejection {
             Self::TooLarge => "TOO_LARGE",
             Self::QuotaExceeded => "QUOTA_EXCEEDED",
             Self::Busy => "BUSY",
-            Self::DiskLimit => "DISK_LIMIT",
             Self::WritesUnavailable => "WRITES_UNAVAILABLE",
         }
     }

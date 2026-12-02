@@ -150,18 +150,18 @@ pub fn ownership(binary: &Path) -> Result<()> {
         b"keep me".to_vec(),
     )?;
     equal(
-        "no manifest installed in foreign directory",
-        f.data.join("MANIFEST").exists(),
+        "no log installed in foreign directory",
+        f.data.join("append.log").exists(),
         false,
     )?;
 
-    let f = Fixture::new(binary, "lock-without-manifest")?;
+    let f = Fixture::new(binary, "lock-without-log")?;
     let lock = f.data.join("LOCK");
     std::fs::write(&lock, b"")?;
     f.refuse(&[])?;
     equal(
         "LOCK-only refusal did not initialize",
-        f.data.join("MANIFEST").exists(),
+        f.data.join("append.log").exists(),
         false,
     )?;
     std::fs::remove_file(lock)?;
@@ -238,7 +238,7 @@ pub fn io_failures(binary: &Path) -> Result<()> {
         client.set(b"key", b"old")?,
         Reply::Ok,
     )?;
-    let active = kv_validation::v1_fixture::segment(&f.data, 1);
+    let active = kv_validation::log_fixture::log(&f.data);
     let boundary = fs::metadata(&active)?.len();
     error(
         "partial append is uncertain",

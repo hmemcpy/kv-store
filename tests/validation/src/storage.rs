@@ -1,17 +1,15 @@
 use crate::{Fixture, bulk, closed, equal, error, get, set};
-use kv_validation::v1_fixture::{crc32c, record, segment, write_manifest, write_segment};
+use kv_validation::log_fixture::{crc32c, log, record, write_log};
 use kv_validation::{Client, Reply, Result};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const SEGMENT_HEADER: usize = 24;
 const RECORD_HEADER: usize = 20;
-const MANIFEST: &str = "MANIFEST";
 
-fn overwrite(dir: &Path, id: u64, offset: usize, update: impl FnOnce(&mut [u8])) -> Result<()> {
-    let path = segment(dir, id);
+fn overwrite(dir: &Path, offset: usize, update: impl FnOnce(&mut [u8])) -> Result<()> {
+    let path = log(dir);
     let mut bytes = fs::read(&path)?;
     update(
         bytes
@@ -27,73 +25,39 @@ pub fn corruption(binary: &Path) -> Result<()> {
         "bad-length",
         "bad-payload",
         "valid-crc-impossible-length",
-        "bad-sealed-payload",
-        "sealed-short-header",
-        "sealed-record-boundary",
-        "missing-active",
-        "missing-sealed",
-        "missing-manifest",
-        "bad-manifest-crc",
-        "bad-segment-header",
+        "bad-earlier-payload",
+        "missing-log",
     ] {
         let f = Fixture::new(binary, case)?;
         let baseline = record(1, b"k", b"value")?;
-        let sealed_len = write_segment(
-            &f.data,
-            1,
-            1,
-            &[baseline.clone(), record(1, b"j", b"other")?],
-        )?;
-        write_segment(&f.data, 2, 1, &[baseline])?;
-        write_manifest(&f.data, 1, 2, &[(1, sealed_len)])?;
-        let active = segment(&f.data, 2);
-        let sealed = segment(&f.data, 1);
-        let manifest = f.data.join(MANIFEST);
+        let offset = baseline.len();
+        write_log(&f.data, &[baseline, record(1, b"j", b"other")?])?;
+        fs::write(f.data.join("LOCK"), b"")?;
         match case {
-            "bad-length" => overwrite(&f.data, 2, SEGMENT_HEADER + 12, |tail| tail[0] = 120)?,
-            "bad-payload" => overwrite(&f.data, 2, SEGMENT_HEADER + RECORD_HEADER + 1, |tail| {
-                tail[0] ^= 1
-            })?,
-            "valid-crc-impossible-length" => overwrite(&f.data, 2, SEGMENT_HEADER, |tail| {
+            "bad-length" => overwrite(&f.data, offset + 12, |tail| tail[0] = 120)?,
+            "bad-payload" => overwrite(&f.data, offset + RECORD_HEADER + 1, |tail| tail[0] ^= 1)?,
+            "valid-crc-impossible-length" => overwrite(&f.data, offset, |tail| {
                 tail[8..12].copy_from_slice(&1_048_577_u32.to_le_bytes());
                 let crc = crc32c(&tail[..16]);
                 tail[16..20].copy_from_slice(&crc.to_le_bytes());
             })?,
-            "bad-sealed-payload" => {
-                overwrite(&f.data, 1, SEGMENT_HEADER + RECORD_HEADER + 1, |tail| {
-                    tail[0] ^= 1
-                })?
-            }
-            "sealed-short-header" => OpenOptions::new()
-                .write(true)
-                .open(sealed)?
-                .set_len(sealed_len - 26)?,
-            "sealed-record-boundary" => OpenOptions::new()
-                .write(true)
-                .open(sealed)?
-                .set_len(sealed_len - 30)?,
-            "missing-active" => fs::remove_file(active)?,
-            "missing-sealed" => fs::remove_file(sealed)?,
-            "missing-manifest" => fs::remove_file(manifest)?,
-            "bad-manifest-crc" => {
-                let mut bytes = fs::read(&manifest)?;
-                bytes[12] ^= 1;
-                fs::write(manifest, bytes)?;
-            }
-            "bad-segment-header" => overwrite(&f.data, 2, 20, |tail| tail[0] ^= 1)?,
+            "bad-earlier-payload" => overwrite(&f.data, RECORD_HEADER + 1, |tail| tail[0] ^= 1)?,
+            "missing-log" => fs::remove_file(log(&f.data))?,
             _ => return Err("unknown corruption case".into()),
         }
+        let before = fs::read(log(&f.data)).ok();
         f.refuse(&[]).map_err(|e| format!("{case}: {e}"))?;
+        equal("refusal preserves log", fs::read(log(&f.data)).ok(), before)?;
     }
-    for short_len in [8, RECORD_HEADER + 2] {
-        let f = Fixture::new(binary, "active-tail")?;
-        let last_boundary = write_segment(&f.data, 1, 1, &[record(1, b"old", b"kept")?])?;
-        write_manifest(&f.data, 1, 1, &[])?;
-        let active = segment(&f.data, 1);
+    let tail = record(1, b"tail", b"not-a-record")?;
+    for short_len in 1..tail.len() {
+        let f = Fixture::new(binary, "short-tail")?;
+        let last_boundary = write_log(&f.data, &[record(1, b"old", b"kept")?])?;
+        let active = log(&f.data);
         OpenOptions::new()
             .append(true)
             .open(&active)?
-            .write_all(&record(1, b"tail", b"not-a-record")?[..short_len])?;
+            .write_all(&tail[..short_len])?;
         let server = f.start(&[])?;
         equal(
             "short tail truncated before readiness",
@@ -130,25 +94,21 @@ pub fn corruption(binary: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn historical(binary: &Path) -> Result<()> {
-    let f = Fixture::new(binary, "historical-v1")?;
-    let old = b"legacy\0value\r\n";
-    let len = write_segment(
+pub fn recovery_limits(binary: &Path) -> Result<()> {
+    let f = Fixture::new(binary, "recovery-limits")?;
+    let old = b"stored\0value\r\n";
+    write_log(
         &f.data,
-        8,
-        1,
         &[
-            record(1, b"q", b"sealed-old")?,
+            record(1, b"q", b"previous")?,
             record(1, b"long-key", b"v")?,
             record(2, b"q", b"other-tenant")?,
+            record(1, b"q", old)?,
         ],
     )?;
-    write_segment(&f.data, 2, 1, &[record(1, b"q", old)?])?;
-    write_segment(&f.data, 9, 1, &[record(1, b"q", b"unlisted")?])?;
-    fs::write(f.data.join("compaction.tmp"), b"incomplete output")?;
-    let foreign = f.data.join("segment-foreign");
-    fs::write(&foreign, b"foreign")?;
-    write_manifest(&f.data, 1, 2, &[(8, len)])?;
+    let unrelated = f.data.join("notes.tmp");
+    let foreign_bytes = record(1, b"q", b"not in the log")?;
+    fs::write(&unrelated, &foreign_bytes)?;
     let args = [
         "--max-key-bytes",
         "1",
@@ -160,13 +120,17 @@ pub fn historical(binary: &Path) -> Result<()> {
     let server = f.start(&args)?;
     let mut client = server.connect()?;
     equal(
-        "unlisted temporary output removed",
-        f.data.join("compaction.tmp").exists(),
-        false,
+        "unrecognized temporary file left untouched",
+        fs::read(&unrelated)?,
+        foreign_bytes.clone(),
     )?;
-    equal("historical oversized value", client.get(b"q")?, bulk(old))?;
     equal(
-        "historical long key under lowered SET cap",
+        "stored value under lowered cap",
+        client.get(b"q")?,
+        bulk(old),
+    )?;
+    equal(
+        "stored key under lowered SET cap",
         client.get(b"long-key")?,
         bulk(b"v"),
     )?;
@@ -193,9 +157,9 @@ pub fn historical(binary: &Path) -> Result<()> {
     )?;
     server.shutdown()?;
     equal(
-        "foreign file survives cleanup",
-        fs::read(foreign)?,
-        b"foreign".to_vec(),
+        "foreign file left untouched",
+        fs::read(unrelated)?,
+        foreign_bytes,
     )?;
     let server = f.start(&[])?;
     let mut client = server.connect()?;
@@ -220,20 +184,13 @@ pub fn historical(binary: &Path) -> Result<()> {
         bulk(b"other-tenant"),
     )?;
     server.shutdown()?;
-    for (segment_version, manifest_version) in [(2, 1), (1, 2)] {
-        let f = Fixture::new(binary, "unsupported-format")?;
-        write_segment(&f.data, 1, segment_version, &[])?;
-        write_manifest(&f.data, manifest_version, 1, &[])?;
-        f.refuse(&[])?;
-    }
     Ok(())
 }
 
 pub fn slow_reader(binary: &Path) -> Result<()> {
     let f = Fixture::new(binary, "slow-reader")?;
     let value = vec![b'v'; 16 * 1024 * 1024];
-    write_segment(&f.data, 1, 1, &[record(1, b"big", &value)?])?;
-    write_manifest(&f.data, 1, 1, &[])?;
+    write_log(&f.data, &[record(1, b"big", &value)?])?;
     let server = f.start(&["--max-connections", "2", "--io-timeout-ms", "750"])?;
     let mut slow = server.connect()?;
     let mut peer = server.connect()?;
@@ -294,90 +251,41 @@ pub fn slow_reader(binary: &Path) -> Result<()> {
     server.shutdown()
 }
 
-pub fn rotation(binary: &Path) -> Result<()> {
-    for fail_install in [false, true] {
-        let f = Fixture::new(binary, "rotation")?;
-        let args = [
-            "--max-key-bytes",
-            "8",
-            "--max-value-bytes",
-            "64",
-            "--segment-bytes",
-            "128",
-        ];
-        let server = f.start(&args)?;
+pub fn append_history(binary: &Path) -> Result<()> {
+    let f = Fixture::new(binary, "append-history")?;
+    let mut expected = Vec::new();
+    for pass in 0..3u8 {
+        let server = f.start(&[])?;
         let mut client = server.connect()?;
-        equal(
-            "first segment",
-            client.set(b"firstkey", &[b'a'; 64])?,
-            Reply::Ok,
-        )?;
-        let first = fs::read(f.data.join(MANIFEST))?;
-        if fail_install {
-            // A real create_new collision fails manifest staging after the
-            // new segment exists, before any new record can be appended.
-            fs::write(f.data.join("MANIFEST.tmp"), b"occupied")?;
-            error(
-                "failed manifest staging",
-                client.set(b"next-key", &[b'b'; 64])?,
-                "WRITES_UNAVAILABLE",
-            )?;
-            error(
-                "later writes disabled",
-                client.set(b"future", b"c")?,
-                "WRITES_UNAVAILABLE",
-            )?;
+        if pass != 0 {
             equal(
-                "old manifest retained",
-                fs::read(f.data.join(MANIFEST))?,
-                first,
-            )?;
-            equal(
-                "uninstalled active has no appended record",
-                fs::metadata(segment(&f.data, 2))?.len(),
-                24,
-            )?;
-        } else {
-            equal(
-                "rotate and append",
-                client.set(b"next-key", &[b'b'; 64])?,
-                Reply::Ok,
-            )?;
-            equal(
-                "manifest changed",
-                fs::read(f.data.join(MANIFEST))? != first,
-                true,
+                "latest overwrite replays",
+                client.get(b"key")?,
+                bulk(&[pass - 1; 31]),
             )?;
         }
-        equal(
-            "old key stays readable",
-            client.get(b"firstkey")?,
-            bulk(&[b'a'; 64]),
-        )?;
+        for value in [&[pass; 7][..], &[pass; 31][..]] {
+            equal("append overwrite", client.set(b"key", value)?, Reply::Ok)?;
+            expected.extend(record(1, b"key", value)?);
+        }
         server.shutdown()?;
-        for restart in 0..2 {
-            let server = f.start(&args)?;
-            let mut client = server.connect()?;
-            equal(
-                "old data survives rotation",
-                client.get(b"firstkey")?,
-                bulk(&[b'a'; 64]),
-            )?;
-            let expected = if fail_install && restart == 0 {
-                Reply::Bulk(None)
-            } else {
-                bulk(&[b'b'; 64])
-            };
-            equal("new active replay", client.get(b"next-key")?, expected)?;
-            if restart == 0 {
-                equal(
-                    "writes resume",
-                    client.set(b"next-key", &[b'b'; 64])?,
-                    Reply::Ok,
-                )?;
-            }
-            server.shutdown()?;
-        }
+        equal(
+            "all history retained in one file",
+            fs::read(log(&f.data))?,
+            expected.clone(),
+        )?;
+        let mut names = fs::read_dir(&f.data)?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
+        equal(
+            "only log and lock created",
+            names,
+            vec![
+                std::ffi::OsString::from("LOCK"),
+                std::ffi::OsString::from("append.log"),
+            ],
+        )?;
     }
     Ok(())
 }

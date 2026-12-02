@@ -1,11 +1,12 @@
 use crate::{
     Config, Key, Rejection, Reservation, SharedValue, TenantId, Value, WriteError,
-    disk::{self, Active, Directory},
-    format::{self, Manifest, SEGMENT_HEADER, SegmentId, VerifiedRecord},
+    disk::Directory,
+    format::{self, VerifiedRecord},
     map::{Recovered, Tenant},
 };
 use std::{
     collections::HashMap,
+    fs::File,
     io::{self, BufWriter, Write},
     sync::{
         Arc,
@@ -71,17 +72,14 @@ struct Prepared {
 }
 
 pub(crate) struct Writer {
-    dir: Arc<Directory>,
+    _dir: Arc<Directory>,
     config: Arc<Config>,
     stopping: Arc<AtomicBool>,
     disabled: Arc<AtomicBool>,
     // Keeps recovered tenants other than the configured tenant resident.
     registry: HashMap<TenantId, Arc<Tenant>>,
     logical: usize,
-    disk_bytes: u64,
-    manifest: Manifest,
-    active: Active,
-    last_id: SegmentId,
+    log: File,
 }
 
 impl Writer {
@@ -92,7 +90,7 @@ impl Writer {
         disabled: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let mut recovered: HashMap<TenantId, Recovered> = HashMap::new();
-        let (manifest, active, disk_bytes) = dir.recover(|record: VerifiedRecord| {
+        let log = dir.recover(|record: VerifiedRecord| {
             let (id, key, value) = record.into_parts();
             if !recovered.contains_key(&id) {
                 recovered.try_reserve(1).map_err(io::Error::other)?;
@@ -105,18 +103,14 @@ impl Writer {
             .try_fold(0usize, |total, map| total.checked_add(map.logical))
             .ok_or_else(|| format::invalid("node quota accounting overflow"))?;
         let registry = Tenant::registry(recovered);
-        let last_id = manifest.high_water;
         Ok(Self {
-            dir,
+            _dir: dir,
             config,
             stopping,
             disabled,
             registry,
             logical,
-            disk_bytes,
-            manifest,
-            active,
-            last_id,
+            log,
         })
     }
 
@@ -158,31 +152,6 @@ impl Writer {
     fn integrity_failure(&self, phase: &str) {
         self.fail_closed(phase, &io::Error::other("tenant map poisoned"));
         self.stopping.store(true, Release);
-    }
-
-    fn next_id(&mut self) -> io::Result<SegmentId> {
-        self.last_id = SegmentId(
-            self.last_id
-                .0
-                .checked_add(1)
-                .ok_or_else(|| format::invalid("segment IDs exhausted"))?,
-        );
-        Ok(self.last_id)
-    }
-
-    fn rotate(&mut self) -> io::Result<()> {
-        let id = self.next_id()?;
-        let new = self.dir.create_active(id)?;
-        self.disk_bytes += SEGMENT_HEADER as u64;
-        let mut manifest = self.manifest.clone();
-        manifest.generation = disk::next_generation(manifest.generation)?;
-        manifest.high_water = self.last_id;
-        manifest.sealed.push(self.active.sealed());
-        manifest.active = id;
-        self.dir.install(&manifest)?;
-        let _ = std::mem::replace(&mut self.active, new).seal();
-        self.manifest = manifest;
-        Ok(())
     }
 
     fn process(&mut self, batch: Batch) {
@@ -236,18 +205,15 @@ impl Writer {
             drop((key, value, reservation));
             result
         };
-        let result = self
-            .append(tenant.id, &prepared, plan.bytes, plan.rotate)
-            .and_then(|()| {
-                self.sync_active()
-                    .map_err(|()| WriteError::OutcomeUnknown)?;
-                if !self.publish(&tenant, &mut prepared, plan.tenant_logical) {
-                    return Err(WriteError::OutcomeUnknown);
-                }
-                self.logical = plan.node_logical;
-                replies.extend(prepared.drain(..).map(release));
-                Ok(())
-            });
+        let result = self.append(tenant.id, &prepared).and_then(|()| {
+            self.sync_log().map_err(|()| WriteError::OutcomeUnknown)?;
+            if !self.publish(&tenant, &mut prepared, plan.tenant_logical) {
+                return Err(WriteError::OutcomeUnknown);
+            }
+            self.logical = plan.node_logical;
+            replies.extend(prepared.drain(..).map(release));
+            Ok(())
+        });
         replies.extend(prepared.into_iter().map(release));
         for tx in replies {
             self.receipt(tx, result);
@@ -259,9 +225,6 @@ impl Writer {
         let mut node_logical = self.logical;
         let mut prior = HashMap::<&[u8], usize>::new();
         let mut new_keys = 0;
-        let mut bytes = 0u64;
-        let available = self.config.disk.saturating_sub(self.disk_bytes);
-        let mut rotate = false;
         let decisions = tenant.look(|index| {
             batch
                 .iter()
@@ -282,25 +245,12 @@ impl Writer {
                     )?;
                     let node_next =
                         quota(node_logical, old_bytes, new_delta, self.config.node_quota)?;
-                    let next_bytes = bytes + job.encoded_len() as u64;
-                    let next_rotate = self.active.len() > SEGMENT_HEADER as u64
-                        && self.active.len().saturating_add(next_bytes) > self.config.segment;
-                    if next_bytes.saturating_add(if next_rotate {
-                        SEGMENT_HEADER as u64
-                    } else {
-                        0
-                    }) > available
-                    {
-                        return Err(Rejection::DiskLimit);
-                    }
                     if old.is_none() {
                         new_keys += 1;
                     }
                     prior.insert(key, val);
                     tenant_logical = tenant_next;
                     node_logical = node_next;
-                    bytes = next_bytes;
-                    rotate = next_rotate;
                     Ok(())
                 })
                 .collect::<Vec<_>>()
@@ -323,8 +273,6 @@ impl Writer {
                         .collect(),
                     tenant_logical,
                     node_logical,
-                    bytes: 0,
-                    rotate: false,
                 });
             }
         }
@@ -332,41 +280,25 @@ impl Writer {
             decisions,
             tenant_logical,
             node_logical,
-            bytes,
-            rotate,
         })
     }
 
-    fn append(
-        &mut self,
-        tenant: TenantId,
-        jobs: &[Prepared],
-        bytes: u64,
-        rotate: bool,
-    ) -> Result<(), WriteError> {
-        if rotate && let Err(e) = self.rotate() {
-            self.fail_closed("before append", &e);
-            return Err(Rejection::WritesUnavailable.into());
-        }
+    fn append(&mut self, tenant: TenantId, jobs: &[Prepared]) -> Result<(), WriteError> {
         let append = {
-            let mut out = BufWriter::with_capacity(64 << 10, self.active.append_handle());
+            let mut out = BufWriter::with_capacity(64 << 10, &mut self.log);
             let result = encode(&mut out, tenant, jobs).and_then(|()| out.flush());
             // BufWriter::drop would retry buffered writes after a failed flush.
             let _ = out.into_parts();
             result
         };
-        let result = append.map(|()| {
-            self.active.advance(bytes);
-            self.disk_bytes += bytes;
-        });
-        result.map_err(|e| {
+        append.map_err(|e| {
             self.fail_closed("append", &e);
             WriteError::OutcomeUnknown
         })
     }
 
-    fn sync_active(&self) -> Result<(), ()> {
-        if let Err(e) = self.active.sync() {
+    fn sync_log(&self) -> Result<(), ()> {
+        if let Err(e) = self.log.sync_data() {
             self.fail_closed("sync", &e);
             return Err(());
         }
@@ -395,8 +327,6 @@ struct Plan {
     decisions: Vec<Result<(), Rejection>>,
     tenant_logical: usize,
     node_logical: usize,
-    bytes: u64,
-    rotate: bool,
 }
 
 fn quota(current: usize, remove: usize, add: usize, limit: usize) -> Result<usize, Rejection> {

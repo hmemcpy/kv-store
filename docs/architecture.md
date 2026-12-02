@@ -2,7 +2,7 @@
 
 **One writer makes writes durable and ordered. Reads use the last published in-memory state without waiting for disk I/O.**
 
-The blocking TCP server uses a shared in-memory index and one durable writer. Compaction is deliberately omitted; the log retains overwritten records.
+The blocking TCP server uses a shared in-memory index and one durable writer. A single append file retains all writes, including overwritten records. There is no rollover, compaction, or configured disk cap.
 
 The alternatives considered below explain each choice using measured results and correctness checks. Benchmarks are not part of the maintained implementation. Measurements apply to the source revisions and Linux-orb workloads linked with each result, not to production hardware. “p99” is the latency at which 99% of measured requests finished.
 
@@ -18,9 +18,9 @@ The assignment requires a justified design for GET and SET. Durability, multiple
 >
 > “For each area, describe what you chose, the alternatives you considered, and why you picked one over the others.”
 
-**Is this overbuilt for the assignment?** An in-memory HashMap and a simple command loop would be a valid smaller answer. Durable acknowledgements and reads during disk waits account for much of the extra code. Disk admission bounds log size by refusing writes, not by reclaiming space.
+**Is this overbuilt for the assignment?** An in-memory HashMap and a simple command loop would be a valid smaller answer. Durable acknowledgements and reads during disk waits account for much of the extra code. The PDF explicitly says: “You decide what the system guarantees (in-memory or durable, single node or distributed, and so on).” Its “Storage and durability,” “Performance and limits,” and “Testing” headings ask for reasoned choices. They do not require compaction, rollover, checksums, versioning, disk budgets, crash recovery, or fsync.
 
-**What is the implementation's scope?** A local blocking server and console must demonstrate SET, GET, overwrite, missing and empty values, concurrent clients, and recovery after restart. Keep the chosen durability and resource-safety guarantees. Use documented defaults rather than add tuning modes. Compaction, authentication, replication, automatic retries, monitoring infrastructure, and further performance experiments are outside this implementation. The optional Tokio adapter is not part of the presentation path. Existing format compatibility remains necessary to read stored data; it is not a reason to build a general migration framework.
+**What is the implementation's scope?** A local blocking server and console must demonstrate SET, GET, overwrite, missing and empty values, concurrent clients, and recovery after restart. Keep the chosen durability and resource-safety guarantees. Use documented defaults rather than add tuning modes. Compaction, authentication, replication, automatic retries, monitoring infrastructure, and further performance experiments are outside this implementation. The optional Tokio adapter is not part of the presentation path. Only the current storage format is supported; backward compatibility and migration machinery are outside the assignment.
 
 ## 1. Contract
 
@@ -38,10 +38,10 @@ The dataset must fit in RAM. Compaction, replication, authentication, distributi
 | Layer | What it provides | Could a smaller store omit it? |
 | --- | --- | --- |
 | Validated record framing, checksums, sync, replay, tail repair, directory lock, uncertain-write handling | Durable acknowledgements and corruption detection under the stated failure assumptions | Not without replacing the mechanism or weakening its guarantee |
-| Segments, manifest, exact sealed lengths, atomic installation and directory sync | Safe ownership and recovery of this multi-file format | A separately designed single-log format could avoid rotation and manifests; this format cannot simply ignore them |
+| Durable log creation and directory sync | Preserve the log's name as well as its contents | File sync alone does not make a newly created name durable |
 | One writer thread, queue, batching, RwLocks, shared values, independent GET path | Ordered writes with batching and reads during disk waits | A single command loop could be durable, but would give up read progress during sync; batching is an optimization |
-| Request bounds, byte admission, quotas, disk budget, deadlines | Bounded resource use and refusal under pressure | Durability alone does not require these exact policies, but removing them weakens the chosen resource-safety contract |
-| Tenant registry, RESP2/TCP, console, optional Tokio adapter | Namespacing, interoperability, access, connection scheduling | Not intrinsic to durability; persisted tenant IDs and existing clients still constrain compatible changes |
+| Request bounds, byte admission, quotas, deadlines | Bound admitted work and live payload bytes | These policies protect memory and connections; log growth is deliberately unbounded |
+| Tenant registry, RESP2/TCP, console, optional Tokio adapter | Namespacing, interoperability, access, connection scheduling | Not intrinsic to durability; these define the supported access and namespacing contract |
 
 The assignment states: “Anything not specified here (key and value size limits, encoding, wire protocol, transport) is yours to define. State your assumptions.” The wire protocol is length-prefixed RESP2 over TCP, supported by a [client API and console](../crates/client/README.md).
 
@@ -62,8 +62,8 @@ The assignment states: “Anything not specified here (key and value size limits
 | --- | --- |
 | TCP connection worker | Decode one request, call the store, and send one reply. Enforce framing and socket deadlines. |
 | `Engine` and `Store` | `Engine` owns recovery and the writer's lifetime. Workers share `Store` handles for reads and write admission. |
-| `Writer` | Own the write queue's consumer, append order, quota decisions, active log, and manifest changes. |
-| `Directory` | Own the data-directory lock and implement file creation, replay, synchronization, and manifest installation. |
+| `Writer` | Own the write queue's consumer, append order, quota decisions, and log handle. |
+| `Directory` | Own the data-directory lock and implement durable log creation, replay, and tail repair. |
 
 Each tenant has a `HashMap<Key, Arc<Value>>` behind an `RwLock`. The lock allows concurrent readers or one writer. `Arc` shares immutable value bytes so a response can outlive the map lock without copying the value.
 
@@ -84,8 +84,8 @@ Each tenant has a `HashMap<Key, Arc<Value>>` behind an `RwLock`. The lock allows
 For `SET greeting "hello"`:
 
 1. **Decode and admit.** The decoder checks lengths and reserves bytes before reading each body. `Store::try_set` checks the write's bounds and reservation, then tries the bounded queue. Queue admission is not a commit.
-2. **Plan.** The writer takes one job and drains already waiting jobs up to the batch cap. It checks quota and disk changes in order, including earlier writes to the same key in that batch, and reserves map capacity before append.
-3. **Append and sync.** It encodes accepted records into the active log and synchronizes the file. A batch shares one sync; sparse traffic is not deliberately delayed to fill it.
+2. **Plan.** The writer takes one job and drains already waiting jobs up to the batch cap. It checks quota changes in order, including earlier writes to the same key in that batch, and reserves map capacity before append.
+3. **Append and sync.** It encodes accepted records into `append.log` and synchronizes the file. A batch shares one sync; sparse traffic is not deliberately delayed to fill it.
 4. **Publish.** After sync succeeds, the writer briefly takes the tenant's write lock and updates the map in order. It holds no map lock during disk I/O.
 5. **Complete and reply.** The writer releases temporary charges and invokes completion callbacks. The connection sends OK, then handles its next command.
 
@@ -122,7 +122,7 @@ While a SET is syncing, another connection can read the previous committed value
 | Result | What the client can conclude |
 | --- | --- |
 | OK | This write was synced and published. A later write may already have replaced it. |
-| Definite rejection | This attempt was not logged: for example, invalid input, BUSY, a quota, or the disk budget. |
+| Definite rejection | This attempt was not logged: for example, invalid input, BUSY, or a memory quota. |
 | OUTCOME_UNKNOWN, timeout, or lost reply | The write may survive. The client cannot infer that it failed. |
 
 Append or sync errors disable further writes. Reads may continue from the published map while its integrity is known; a map-integrity failure stops serving. Disconnecting does not cancel an admitted SET.
@@ -135,36 +135,40 @@ Append or sync errors disable further writes. Reads may continue from the publis
 
 ## 6. Recovery
 
-The append-only log is split into one writable **active segment** and older **sealed segments**. A checksummed **manifest** lists their replay order, the exact sealed lengths, and the active segment. It decides which files belong to the database; scanning filenames does not.
+`append.log` is a sequence of SET records in writer order. Each record contains a tenant ID, key/value lengths, a header checksum, the bytes, and a record checksum. There is no file header, version, manifest, or segment list. `LOCK` provides exclusive ownership; unrelated files are neither replayed nor deleted.
 
 Before serving, the server:
 
 1. Acquires an OS-backed exclusive lock on the directory. A leftover `LOCK` file alone does not establish ownership.
-2. Validates the manifest and replays its sealed segments, then the active segment. Each record checks both its length header and its contents.
-3. Repairs only an incomplete final active record. Bad checksums, missing listed files, and sealed-length mismatches stop startup.
-4. Syncs the recovered active file before exposing values, even if no truncation was needed. A killed process may leave complete but unsynced bytes in the OS cache.
+2. Replays `append.log` from the beginning. Each record checks both its length header and its contents; the latest record for each tenant/key wins.
+3. Truncates only an incomplete final record. Bad checksums, impossible lengths, or a missing log in an established directory stop startup.
+4. Syncs the recovered file before exposing values, even if no truncation was needed. A killed process may leave complete but unsynced bytes in the OS cache. The directory is also synced before serving.
 
-Recovery retains valid historical data even when current admission limits are lower. An over-quota store can keep its data and accept shrinking writes while refusing further growth. Initialization is allowed only for an empty directory.
+Recovery retains valid data when admission limits change between restarts. An over-quota store can keep its data and accept shrinking writes while refusing further growth. Initialization is allowed only for an empty directory; a pre-existing `LOCK` without a log fails closed. Creation syncs the empty log and its directory before serving. Interrupted initialization can require manual inspection; it never silently resets an established store.
 
 **Implementation:** [`Directory::recover`](../crates/kv-store/src/disk.rs), [storage format](storage-format.md).
 
 ### Alternatives considered: storage safety
 
-**Why two checksums, exact lengths, a manifest, and a lock?** They protect different facts. The header checksum protects lengths before replay trusts them; the record checksum detects payload damage. Exact sealed lengths catch removal of whole valid records. The manifest excludes orphan output and requires listed files; the OS lock excludes competing owners. Historical alternatives respectively discarded a damaged record as a short tail, returned corrupted bytes, replayed the wrong files, or served stale data from two owners. A leftover LOCK file alone proves nothing. [Storage comparisons][comparison-study].
+**Why two checksums and a lock?** The header checksum protects lengths before replay trusts them; the record checksum detects payload damage. The OS lock excludes competing owners. Historical alternatives discarded a damaged record as a short tail, returned corrupted bytes, or served stale data from two owners. A leftover LOCK file alone proves nothing. [Storage comparisons][comparison-study].
 
 **Is checksumming free beside disk sync?** No. Removing all checksums cut whole-process CPU per completion by about 65.8% for large values, but accepted corrupted data. Removing just the header checksum saved four bytes without a material large-record speed gain. A faster verified checksum is a possible optimization; deleting detection changes the promise. These measurements do not isolate checksum CPU alone. [Checksum trials][storage-study].
 
-**Why sync during recovery, even without a repaired tail?** A process kill can leave complete unsynced records in the OS cache. Recovery must make those bytes durable before serving them or rolling over the format. The storage model demonstrates possible loss without this sync; syscall traces check the ordering in the implementation. Ordinary restart success does not establish persistence. [Recovery evidence](persistence-model.md).
+**Why sync during recovery, even without a repaired tail?** A process kill can leave complete unsynced records in the OS cache. Recovery must make those bytes durable before serving them. The storage model demonstrates possible loss without this sync. Ordinary restart success does not establish persistence. [Recovery evidence and limits](persistence-model.md).
 
-**Can every short tail be repaired safely? How long is restart?** Repair assumes incomplete writes, not arbitrary later damage; damaging truncation may look identical. Checksums and sealed-length errors stop startup. In the no-reclaim diagnostic, warm-cache replay took about 11/23/53–56 seconds at 4/8/16 GiB. The harness's configurable readiness timeout is separate from request deadlines. Cold-cache recovery remains unmeasured. [Sizing studies][sizing-study].
+**What about compatibility and versioning?** They are deliberately omitted. The decoder assumes this one documented layout; it does not identify or migrate another format. A future format change would need explicit format identification and a separate conversion procedure with recovery tests. Use a fresh directory for this implementation rather than reusing a database from a different layout.
+
+**Can every short tail be repaired safely?** Repair assumes interrupted writes, not arbitrary later damage. A short header or a short body after an intact header is repairable; a checksum mismatch stops startup. There is no separately recorded committed length, so removing whole final records is undetectable, and truncating a committed record can resemble an interrupted append. Checksums do not detect deletion or reordering of whole valid records. Durability depends on successful sync preserving acknowledged bytes; backup and stronger integrity metadata are separate hardening work.
+
+**How long is restart?** Recovery scans the whole log, not just the live values. In the historical no-reclaim diagnostic, warm-cache replay took about 11/23/53–56 seconds at 4/8/16 GiB. Those measurements used their recorded storage layout, not this single-file binary. The harness's readiness timeout is separate from request deadlines. Cold-cache recovery remains unmeasured. [Sizing studies][sizing-study].
 
 ## 7. Compaction
 
-**Why omit compaction?** It controls accumulated history, not whether an acknowledged SET survives a crash. Omitting it avoids a rewrite worker, a second map, rewrite budgets, and coordination between file replacement and ongoing writes. This is a finite-write-capacity store, not an indefinitely running overwrite service.
+**Why omit compaction?** It controls accumulated history, not whether an acknowledged SET survives a crash. Omitting it avoids a rewrite worker, a second map, rewrite budgets, and coordination between file replacement and ongoing writes. This is an assignment-sized store, not an indefinitely running overwrite service.
 
-Every successful SET consumes encoded log bytes, even when it replaces a value with a smaller one. Once a record and any required segment header no longer fit the disk budget, SET returns `DISK_LIMIT` before append. GET still serves the last published value. Restart replays the retained history; it does not reclaim obsolete records. Raising the budget permits more writes only if physical space is available. Deleting listed segments would lose data and is not a supported remedy.
+Every successful SET adds encoded bytes to the same file, even when it replaces a value with a smaller one. There is no configured disk budget or automatic reclaim. The filesystem's available space and maximum file size are the physical limits. An append or sync failure reports `OUTCOME_UNKNOWN` for the attempted batch, disables later writes, and leaves GET serving the last published map. Restart replays retained history; it does not free space.
 
-**Why keep rotation and the manifest?** Rotation limits individual segment size and records exact lengths for sealed history. It does not reclaim disk space. The writer syncs the new segment and its directory entry, installs a synced manifest by atomic rename, and syncs the directory before appending to the new active segment. These are safety requirements of the current format. [Implementation](../crates/kv-store/src/disk.rs).
+**What about rollover?** It is deliberately omitted along with manifests and segment bookkeeping. Rollover bounds individual file sizes, not total history. If needed, the writer would finish and sync a batch, create and sync the next file and its directory entry, durably install ordered replay metadata, and only then append to the new file. Every handoff would need interruption tests. Without compaction or retention rules, all rolled files would still be required.
 
 ### Alternatives considered: reclaiming disk space
 
@@ -172,15 +176,15 @@ Every successful SET consumes encoded log bytes, even when it replaces a value w
 
 **How would offline compaction work?** A separate maintenance command, with the server stopped, would:
 
-1. Hold the same exclusive directory lock, validate and recover the entire manifest-listed history, and keep the latest value for every tenant/key, including tenants not currently served.
-2. Reserve memory and enough disk space for old and new files to coexist. Use fresh segment IDs above the allocation high-water mark. If space is insufficient, leave the existing database intact.
-3. Write a checksummed replacement sealed segment and a new empty active segment. Sync both files and their directory entries.
-4. Write and sync a new manifest naming only those files, atomically rename it over `MANIFEST`, then sync the directory. Before that final sync, either complete file set must remain recoverable.
-5. Only after the manifest switch is durable, delete obsolete files and sync the directory again. An uncertain installation must stop maintenance and preserve both sets for recovery.
+1. Hold the same exclusive directory lock, replay the log, and keep the latest value for every tenant/key, including tenants not currently served.
+2. Ensure enough memory and disk space for the old and replacement files to coexist. If space is insufficient, leave the database intact.
+3. Write the latest values as checksummed records to a new temporary file in the same directory and sync it.
+4. Atomically rename the replacement over `append.log`, then sync the directory. Before that sync, either complete log must recover the same state. Do not resume writes until installation is durable.
+5. On an uncertain installation, stop maintenance and inspect recovery state. Temporary-file ownership and cleanup would belong to that command, not the normal append path.
 
-This command is not implemented. Validation would need interruption tests at every file/manifest boundary, both possible manifests before directory sync, repeated restart, multi-tenant retention, and memory/disk failures. Existing v1 compacted files remain readable; startup also recognizes unlisted `compaction.tmp` files for cleanup.
+This command is not implemented. Validation would need interruption tests around file sync, rename, and directory sync, repeated restart, multi-tenant retention, and memory/disk failures.
 
-**What would online compaction add?** Rewrite a fixed sealed prefix while writes continue in the active log. Only the writer could install the replacement, retaining any newer sealed suffix and the active file last. It would need separate memory/disk budgets, completion and shutdown coordination, and tests proving that newer writes cannot be replaced by stale snapshot values. Offline maintenance avoids this concurrency at the cost of downtime.
+**What would online compaction add?** It would need a stable snapshot and a way to retain writes accepted during the rewrite, followed by a writer-coordinated switch. That likely introduces multiple files and replay metadata. It also needs memory/disk budgets and tests proving that newer writes cannot be replaced by stale snapshot values. Offline maintenance avoids this concurrency at the cost of downtime.
 
 ## 8. Resource limits
 
@@ -190,11 +194,10 @@ This command is not implemented. Validation would need interruption tests at eve
 | 1 KiB keys; 1 MiB values | Newly admitted SET payloads |
 | 64 MiB in-flight bytes | Uploads, queued writes, and read replies |
 | 512 MiB tenant and node quotas | Current key/value bytes |
-| 8 GiB log budget | Encoded log bytes, including overwrites |
-| 4 MiB batches; 64 MiB segment target | Work per sync and rotation frequency |
+| 4 MiB batches | Work per sync |
 | 5-second frame/reply deadlines | Incomplete uploads, idle sessions, and slow replies |
 
-These are tuning defaults, not proven optimal sizes. A segment target is soft between batches; the disk budget remains enforced.
+These are tuning defaults, not proven optimal sizes. They do not bound log growth or total process memory.
 
 Defaults and checked overrides live in [Config](../crates/kv-store/src/config.rs). Overrides support boundary tests and operation; they cannot select weaker durability. Fixed internal knobs are 4 KiB connection buffers, a 64 KiB append buffer, and a 2 ms listener/shutdown poll. The writer blocks on its queue when idle.
 
@@ -202,7 +205,7 @@ Defaults and checked overrides live in [Config](../crates/kv-store/src/config.rs
 
 **Why keep both job and byte limits? Is 512 MiB a process-memory cap?** Count-only admission reached about 112 MiB of reservations with 112 maximum-value clients; the 64 MiB arm held about 63 MiB. Command and key bytes explain why it did not fit 64 maximum-value writes. These are payload charges, not total process memory: map capacity, allocations, stacks, and old reader-held bytes need separate headroom. [Admission comparisons][core-study].
 
-**Did the defaults actually bind? Why keep overrides?** With one pending command per connection, 128 connections cannot fill 128 queue slots while another write is active. Queue-pressure tests raised the connection limit. Actual 4/8/16 GiB disk trials reached their caps; encoded overhead and prefill mean raw value counts differ from nominal capacity. Overrides let ordinary binaries test these boundaries and recovery under lowered limits without weaker storage modes. Enforcement is measured; optimal sizing is not. [Default-size studies][sizing-study].
+**Did the defaults actually bind? Why keep overrides?** With one pending command per connection, 128 connections cannot fill 128 queue slots while another write is active. Queue-pressure tests raised the connection limit. Overrides let ordinary binaries test memory and connection boundaries and recovery under lowered limits without weaker durability modes. Historical 4/8/16 GiB disk-cap trials measured a policy not present in this unbounded log. Enforcement measurements do not establish optimal sizing. [Default-size studies][sizing-study].
 
 **Where does throughput stop scaling?** A rough write ceiling is records per batch divided by append, sync, and publication time. More clients add waiting or rejection once the writer is saturated. Bigger batches can delay readers; checksums and copying may dominate before disk sync does. Production saturation rates and precise crossovers are unestablished: some high-rate runs saturated the load generator instead. [Load methodology][sizing-study].
 
@@ -210,11 +213,11 @@ Defaults and checked overrides live in [Config](../crates/kv-store/src/config.rs
 
 ## Validation
 
-The full validation gate runs formatting, compiler and lint checks, unit/integration and compile-fail tests, and 17 real TCP/subprocess scenarios against each supported transport. Checks include binary framing, limits, ordering, restart, corruption, real partial-write failure, rotation, disk exhaustion across restarts, and reading v1 compacted layouts. A separate persistence model checks possible stable-storage outcomes for append, rotation, and recovery.
+The full validation gate runs formatting, compiler and lint checks, unit/integration and compile-fail tests, and 16 real TCP/subprocess scenarios against each supported transport. Checks include binary framing, limits, ordering, restart, corruption, real partial-write failure, and retained append history. A separate persistence model checks possible stable-storage outcomes for log creation, append, and recovery.
 
 **Which tradeoffs do the results support?** A dedicated writer batches well under contention, but a mutex won at low load. Integrity work was expensive for large values; Tokio mainly saved threads. The design preserves the chosen guarantees without winning every workload. The measurements do not establish optimal defaults.
 
-**Do these tests prove durability?** No physical power-loss certification is claimed. Process kills leave the OS cache intact; the independent persistence model is not the filesystem implementation. Real subprocess tests cover framing, ownership, recovery, and a partial append failure. They do not inject sync or directory-sync failures, pause publication deterministically, or kill at every manifest-switch boundary. [Exact coverage limits](validation.md).
+**Do these tests prove durability?** No physical power-loss certification is claimed. Process kills leave the OS cache intact; the independent persistence model is not the filesystem implementation. Real subprocess tests cover framing, ownership, recovery, and a partial append failure. Separate syscall tracing checked sync-before-OK and an injected write-sync failure on both transports. The maintained suite does not inject sync or directory-sync failures or pause publication deterministically. [Exact coverage limits](validation.md).
 
 **How did you avoid convenient benchmark results?** The comparisons paired alternatives on the same host/revision, alternated order, used noise controls, and separated unsent load, refusal, uncertainty, and completed latency. Scheduled arrivals exposed demand that waiting clients hide, but an overloaded generator could not establish server capacity. Undersampled p99 results were excluded from selection. Removing instrumentation gave no repeatable speedup across 64 trials, not proof it was free; the exporter was omitted because the assignment does not need it. The historical comparison suite's passing alternatives and deliberate weaker-contract examples establish only their tested cases. [Method][sizing-study], [instrumentation control][instrumentation-study], [comparison record][comparison-study].
 
@@ -232,10 +235,10 @@ Assignment section: “What your design should cover.”
 | “High-level architecture” | §2–4: connection workers, shared Store, one writer, independent reads | [Engine](../crates/kv-store/src/engine.rs), [server](../crates/kv-store/src/server.rs); `visibility-and-session-order` checks session order and later peer reads. |
 | “Clients and protocol” | §1 and the API table: RESP2 framing, binary bytes, missing versus empty, client/console | [Decoder and replies](../crates/kv-store/src/resp.rs), [client](../crates/client/src/lib.rs); `protocol`, `request-limits`, and [client tests](../tests/client/client.rs). |
 | “Data structures” | §2: HashMap, short RwLock guards, immutable bytes, shared values and owned reservations | [Map](../crates/kv-store/src/map.rs), [budget](../crates/kv-store/src/budget.rs); [payload tests](../tests/kv-store/payload.rs), [read-lease tests](../tests/kv-store/engine.rs), and compile-fail checks. |
-| “Storage and durability” | §3, §6–7: sync before publication, checksummed log, manifest, recovery; compaction deliberately omitted | [Writer](../crates/kv-store/src/writer.rs), [Directory](../crates/kv-store/src/disk.rs); `process-crash`, `io-failures`, `corruption-and-truncation`, `rotation`, and `disk-budget`. Physical power loss remains unverified. |
+| “Storage and durability” | §3, §6–7: sync before publication, checksummed append file, recovery; compaction and rollover deliberately omitted | [Writer](../crates/kv-store/src/writer.rs), [Directory](../crates/kv-store/src/disk.rs); `process-crash`, `io-failures`, `corruption-and-truncation`, and `append-history`. Physical power loss remains unverified. |
 | “Concurrency control” | §3–4: serialized writes, ordered sessions, reads without disk waits, lock lifetimes | [Writer loop](../crates/kv-store/src/writer.rs), [map](../crates/kv-store/src/map.rs); `visibility-and-session-order`, `slow-reader`, and lease tests. Current tests do not deterministically pause sync. |
 | “Error handling” | §5: rejection versus uncertainty, disabled writes, no automatic retry | [Error types](../crates/kv-store/src/lib.rs), [client](../crates/client/src/lib.rs); `io-failures`, `lost-replies`, and client framing/timeout tests. |
-| “Performance and limits” | §8: batching, bounded work, memory/disk limits, competing costs | [Config](../crates/kv-store/src/config.rs), [budget](../crates/kv-store/src/budget.rs); connection, request, in-flight, quota, disk, and batch checks. Timings are historical, not guarantees. |
+| “Performance and limits” | §8: batching, bounded work, memory limits, unbounded log growth, competing costs | [Config](../crates/kv-store/src/config.rs), [budget](../crates/kv-store/src/budget.rs); connection, request, in-flight, quota, and batch checks. Timings are historical, not guarantees. |
 | “Testing” | Validation: real server processes plus an independent storage model, with stated gaps | [Full gate](../scripts/check.sh), [subprocess tests](../tests/validation/src/main.rs), [persistence model](../tests/persistence-model/src/persistence.rs), [coverage limits](validation.md). No CI compute. |
 | “Extensions (optional)” | Deferred: offline compaction (§7); authentication before untrusted access; replication with a new acknowledgement contract; streamed storage for datasets or values beyond RAM | These extensions are not implemented or claimed as fulfilled features. The tenant ID leaves a place for future identity binding; it does not provide authentication. |
 

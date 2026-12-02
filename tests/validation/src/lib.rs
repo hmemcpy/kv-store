@@ -2,8 +2,8 @@
 //! Real loopback client, subprocess helpers, and histories for regression checks.
 
 mod history;
+pub mod log_fixture;
 mod process;
-pub mod v1_fixture;
 
 pub use history::{Call, Event, History, Outcome};
 pub use kv_client::{Client, Command, Reply};

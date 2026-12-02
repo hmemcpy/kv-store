@@ -69,7 +69,7 @@ impl History {
             (Command::Set(..), Some(Reply::Error(error))) => {
                 match error.split_ascii_whitespace().nth(1) {
                     Some(
-                        "INVALID_REQUEST" | "TOO_LARGE" | "QUOTA_EXCEEDED" | "BUSY" | "DISK_LIMIT"
+                        "INVALID_REQUEST" | "TOO_LARGE" | "QUOTA_EXCEEDED" | "BUSY"
                         | "WRITES_UNAVAILABLE",
                     ) => Outcome::Rejected(error.clone()),
                     _ => Outcome::Uncertain,
