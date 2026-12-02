@@ -1,0 +1,7 @@
+46703 fsync(7</home/user/workspace/.amp/in/orb-backup/recovery-sync-evidence/fixed/segment-00000000000000000001.aof>) = 0
+46703 fsync(4</home/user/workspace/.amp/in/orb-backup/recovery-sync-evidence/fixed>) = 0
+46703 write(1<pipe:[128667]>, "LISTENING 127.0.0.1:44951\n", 26) = 26
+46705 +++ exited with 0 +++
+46706 +++ exited with 0 +++
+46704 +++ exited with 0 +++
+46703 +++ exited with 0 +++

@@ -220,6 +220,65 @@ fn unsynced_repair_can_mix_the_old_tail_with_the_new_append() -> Result<(), Fixt
 }
 
 #[test]
+fn process_restart_syncs_complete_cached_records_before_serving_or_sealing()
+-> Result<(), FixtureError> {
+    let fixed = run_scenario(Scenario::ProcessRestart)?;
+    let skipped = run_scenario(Scenario::ProcessRestartWithoutActiveSync)?;
+    let ready = "process restart ready, no tail to trim";
+    let renamed = "process restart rollover renamed, directory not synced";
+    let sealed = "process restart rollover stable, before readiness";
+
+    for (name, generations) in [
+        (ready, &[1][..]),
+        (renamed, &[1, 2][..]),
+        (sealed, &[2][..]),
+    ] {
+        let boundary = at(&fixed, name)?;
+        assert_eq!(
+            boundary
+                .outcomes
+                .iter()
+                .map(|o| o.generation)
+                .collect::<BTreeSet<_>>(),
+            generations.iter().copied().map(Some).collect(),
+            "{name}"
+        );
+        assert_eq!(boundary.outcomes.len(), generations.len(), "{name}");
+        for outcome in &boundary.outcomes {
+            assert!(outcome.violations.is_empty(), "{name}: {outcome:?}");
+            let replay = outcome.replay.as_ref().map_err(|_| FixtureError)?;
+            assert_eq!(replay.active_tail_bytes, 0);
+            assert_eq!(replay.values.get(&(1, 1)).map(|w| w.id), Some(2));
+        }
+    }
+
+    let boundary = at(&skipped, ready)?;
+    assert_eq!(boundary.visible.get(&(1, 1)).map(|w| w.id), Some(2));
+    assert!(boundary.outcomes.iter().any(|o| {
+        o.violations == [Violation::PublishedWriteLost(2)]
+            && o.replay.as_ref().is_ok_and(|replay| {
+                replay.active_tail_bytes == 0 && replay.values.get(&(1, 1)).map(|w| w.id) == Some(1)
+            })
+    }));
+    for name in [renamed, sealed] {
+        let boundary = at(&skipped, name)?;
+        assert!(boundary.visible.is_empty(), "{name}: startup is not ready");
+        assert!(
+            boundary.outcomes.iter().any(|o| {
+                o.generation == Some(2)
+                    && o.replay == Err(RecoveryError::WrongSealedLength(1))
+                    && o.violations == [Violation::CannotRecover]
+            }),
+            "{name}"
+        );
+    }
+    println!(
+        "ProcessRestartWithoutActiveSync: PublishedWriteLost(2) after readiness; WrongSealedLength(1) after rollover"
+    );
+    Ok(())
+}
+
+#[test]
 fn bad_order_has_specific_counterexamples() -> Result<(), FixtureError> {
     use Scenario::*;
     use Violation::*;

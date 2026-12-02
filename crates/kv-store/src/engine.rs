@@ -1,11 +1,15 @@
 use crate::{
     Config, Decoder, Key, Rejection, RequestId, Reservation, SharedValue, Value, WriteError,
     disk::Directory,
+    experiment::Experiment,
     format,
+    map::{Snapshot, Tenant},
+    queue::{self, Sender},
     support::{Faults, Metrics, elapsed},
-    writer::{Job, ReplyTo, Runtime, Tenant, Writer},
+    writer::{Driver, Job, ReadReply, ReplyTo, Runtime, Work, Writer},
 };
 use std::{
+    collections::HashMap,
     io,
     sync::{
         Arc, Mutex,
@@ -13,7 +17,7 @@ use std::{
             AtomicBool,
             Ordering::{Acquire, Relaxed, Release},
         },
-        mpsc::{self, SyncSender, TrySendError},
+        mpsc::{self, TrySendError},
     },
     thread::{self, JoinHandle},
     time::Instant,
@@ -29,7 +33,7 @@ pub struct Engine {
 /// A handle used by connection workers. Cloning does not create a new write
 /// queue or make shutdown wait for the handle to be dropped.
 #[derive(Clone)]
-pub struct Store(Arc<Core>);
+pub struct Store(Arc<Core>, Arc<Tenant>);
 
 struct Core {
     pub(crate) config: Arc<Config>,
@@ -37,19 +41,57 @@ struct Core {
     pub(crate) metrics: Arc<Metrics>,
     stopping: Arc<AtomicBool>,
     disabled: Arc<AtomicBool>,
-    tenant: Arc<Tenant>,
-    admission: Mutex<Option<SyncSender<Job>>>,
+    registry: HashMap<crate::TenantId, Arc<Tenant>>,
+    admission: Mutex<Option<Sender<Work>>>,
+    driver: Option<Mutex<Option<Driver>>>,
+    record_format: format::RecordFormat,
 }
 
 /// Holds the response's byte charge and an immutable value, without a map lock.
 pub struct ReadLease {
     value: SharedValue,
     _reservation: Reservation,
+    _generation: Option<Arc<Snapshot>>,
 }
 
 impl ReadLease {
     pub fn as_bytes(&self) -> &[u8] {
         self.value.as_bytes()
+    }
+
+    pub(crate) fn lookup_local(
+        index: &crate::map::Index,
+        key: &Key,
+        mut reservation: Reservation,
+    ) -> ReadReply {
+        let Some(value) = index.get(key.as_bytes()) else {
+            return Ok(None);
+        };
+        reservation.add(value.as_bytes().len())?;
+        reservation.mark_read();
+        Ok(Some(Self {
+            value: value.clone(),
+            _reservation: reservation,
+            _generation: None,
+        }))
+    }
+
+    pub(crate) fn lookup(
+        tenant: &Tenant,
+        key: &Key,
+        mut reservation: Reservation,
+        metrics: &Metrics,
+        faults: &Faults,
+    ) -> ReadReply {
+        tenant
+            .get(key, &mut reservation, metrics, faults)
+            .map(|value| {
+                value.map(|(value, generation)| Self {
+                    value,
+                    _reservation: reservation,
+                    _generation: generation,
+                })
+            })
     }
 }
 
@@ -73,10 +115,10 @@ impl Engine {
         let stopping = Arc::new(AtomicBool::new(false));
         let disabled = Arc::new(AtomicBool::new(false));
         let faults = Arc::new(Faults::open(config.control.as_deref(), &data)?);
-        let dir = Arc::new(Directory::lock(data)?);
+        let dir = Arc::new(Directory::lock(data, config.storage_policy())?);
         let config = Arc::new(config);
         let metrics = Arc::new(Metrics::default());
-        let (writer, tenant) = Writer::recover(Runtime {
+        let writer = Writer::recover(Runtime {
             dir: Arc::clone(&dir),
             config: Arc::clone(&config),
             faults: Arc::clone(&faults),
@@ -84,27 +126,62 @@ impl Engine {
             stopping: Arc::clone(&stopping),
             disabled: Arc::clone(&disabled),
         })?;
-        let (tx, rx) = mpsc::sync_channel(config.queue);
-        let worker = thread::Builder::new()
-            .name("kv-writer".into())
-            .spawn(move || writer.run(rx))?;
+        let registry = writer.registry().clone();
+        let tenant = registry
+            .get(&config.tenant)
+            .cloned()
+            .ok_or_else(|| format::invalid("configured tenant missing"))?;
+        let (tx, rx) = queue::bounded(
+            config.queue,
+            config.experiment == Experiment::CondvarQueue,
+            metrics.clone(),
+        );
+        let driver = Driver::new(writer, rx);
+        let (driver, worker) = if config.experiment == Experiment::MutexWriter {
+            (Some(Mutex::new(Some(driver))), None)
+        } else {
+            (
+                None,
+                Some(
+                    thread::Builder::new()
+                        .name("kv-writer".into())
+                        .spawn(move || driver.run())?,
+                ),
+            )
+        };
+        let record_format = dir.record_format();
         Ok(Self {
-            store: Store(Arc::new(Core {
-                config,
-                faults,
-                metrics,
-                stopping,
-                disabled,
+            store: Store(
+                Arc::new(Core {
+                    config,
+                    faults,
+                    metrics,
+                    stopping,
+                    disabled,
+                    registry,
+                    admission: Mutex::new(Some(tx)),
+                    driver,
+                    record_format,
+                }),
                 tenant,
-                admission: Mutex::new(Some(tx)),
-            })),
-            worker: Some(worker),
+            ),
+            worker,
             _dir: dir,
         })
     }
 
     pub fn store(&self) -> Store {
         self.store.clone()
+    }
+
+    pub(crate) fn tenant_store(&self, tenant: crate::TenantId) -> io::Result<Store> {
+        let core = &self.store.0;
+        let tenant = core
+            .registry
+            .get(&tenant)
+            .cloned()
+            .ok_or_else(|| format::invalid("listener tenant missing"))?;
+        Ok(Store(core.clone(), tenant))
     }
 
     /// Stops admission, drains accepted writes, and joins the writer. Stop
@@ -119,6 +196,14 @@ impl Engine {
 
     fn join(&mut self) -> io::Result<()> {
         self.store.stop_admission();
+        if let Some(driver) = &self.store.0.driver
+            && let Some(mut driver) = driver
+                .lock()
+                .map_err(|_| io::Error::other("mutex writer panicked"))?
+                .take()
+        {
+            driver.finish();
+        }
         self.worker.take().map_or(Ok(()), |worker| {
             worker
                 .join()
@@ -137,7 +222,12 @@ impl Drop for Engine {
 
 impl Store {
     pub fn reserve(&self) -> Reservation {
-        Reservation::new(Arc::clone(&self.0.metrics), self.0.config.inflight)
+        let limit = if self.0.config.experiment == Experiment::CountOnly {
+            u64::MAX
+        } else {
+            self.0.config.inflight
+        };
+        Reservation::new(Arc::clone(&self.0.metrics), limit)
     }
 
     pub fn decoder(&self, id: RequestId) -> Decoder {
@@ -145,21 +235,50 @@ impl Store {
     }
 
     pub fn get(&self, key: &Key) -> Result<Option<ReadLease>, Rejection> {
+        if self.0.config.experiment == Experiment::CommandLoop {
+            return self.get_owned(key.clone());
+        }
+        self.read(|| {
+            ReadLease::lookup(
+                &self.1,
+                key,
+                self.reserve(),
+                &self.0.metrics,
+                &self.0.faults,
+            )
+        })
+    }
+
+    pub(crate) fn get_owned(&self, key: Key) -> ReadReply {
+        if self.0.config.experiment != Experiment::CommandLoop {
+            return self.get(&key);
+        }
+        self.read(|| {
+            let mut reservation = self.reserve();
+            reservation.add(key.as_bytes().len())?;
+            let (result, rx) = mpsc::sync_channel(1);
+            self.admit(
+                Work::Get {
+                    tenant: self.1.clone(),
+                    key,
+                    reservation,
+                    result,
+                    queued_at: Instant::now(),
+                },
+                None,
+            )?;
+            rx.recv().unwrap_or(Err(Rejection::WritesUnavailable))
+        })
+    }
+
+    fn read(&self, read: impl FnOnce() -> ReadReply) -> ReadReply {
         self.0.metrics.get_count.fetch_add(1, Relaxed);
-        let mut reservation = self.reserve();
         let result = if self.is_stopping() {
             Err(Rejection::WritesUnavailable)
         } else {
-            self.0.tenant.get(key, &mut reservation, &self.0.metrics)
+            read()
         };
-        result
-            .inspect_err(|&reason| self.0.metrics.reject(reason))
-            .map(|value| {
-                value.map(|value| ReadLease {
-                    value,
-                    _reservation: reservation,
-                })
-            })
+        result.inspect_err(|&reason| self.0.metrics.reject(reason))
     }
 
     /// Attempts admission without waiting for queue space. On `Ok(())`, the
@@ -188,7 +307,7 @@ impl Store {
         let queued = (|| {
             if key.as_bytes().len() > self.0.config.key
                 || value.as_bytes().len() > self.0.config.value
-                || format::record_len(&key, &value) > self.0.config.batch
+                || format::record_len(self.0.record_format, &key, &value) > self.0.config.batch
             {
                 return Err(Rejection::TooLarge);
             }
@@ -198,38 +317,83 @@ impl Store {
             ) {
                 return Err(Rejection::Busy);
             }
-            let gate = self
+            let done = self
                 .0
-                .admission
-                .lock()
-                .map_err(|_| Rejection::WritesUnavailable)?;
-            if self.0.disabled.load(Acquire) || self.is_stopping() {
-                return Err(Rejection::WritesUnavailable);
-            }
-            let tx = gate.as_ref().ok_or(Rejection::WritesUnavailable)?;
+                .driver
+                .as_ref()
+                .map(|_| Arc::new(AtomicBool::new(false)));
+            let result = if let Some(done) = done.clone() {
+                Box::new(move |receipt| {
+                    done.store(true, Release);
+                    result(receipt);
+                }) as ReplyTo
+            } else {
+                result
+            };
             let job = Job {
-                tenant: Arc::clone(&self.0.tenant),
+                tenant: Arc::clone(&self.1),
                 key,
                 value,
                 reservation,
                 result,
                 queued_at: Instant::now(),
             };
-            let bytes = job.encoded_len();
-            if let Err(e) = tx.try_send(job) {
-                // A callback may capture objects with arbitrary Drop behavior.
-                drop(gate);
-                return Err(match e {
-                    TrySendError::Full(_) => Rejection::Busy,
-                    TrySendError::Disconnected(_) => Rejection::WritesUnavailable,
-                });
+            let bytes = job.encoded_len(self.0.record_format);
+            self.admit(Work::Set(job), Some((id, bytes)))?;
+            if let (Some(mutex), Some(done)) = (&self.0.driver, done) {
+                let metrics = &self.0.metrics;
+                metrics.mutex_writer_submissions.fetch_add(1, Relaxed);
+                let start = Instant::now();
+                let guard = match mutex.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        metrics.mutex_writer_contentions.fetch_add(1, Relaxed);
+                        mutex.lock().ok()
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => None,
+                };
+                metrics
+                    .mutex_writer_lock_wait_ns
+                    .fetch_add(elapsed(start), Relaxed);
+                if let Some(mut guard) = guard {
+                    if let Some(driver) = guard.as_mut() {
+                        driver.until(&done);
+                    }
+                } else {
+                    self.0.disabled.store(true, Release);
+                    if let Err(poison) = mutex.lock() {
+                        drop(poison.into_inner().take());
+                    }
+                }
             }
-            self.0
-                .faults
-                .event("queued_admission", id.connection, id.request, bytes);
             Ok(())
         })();
         queued.inspect_err(|&reason| self.0.metrics.reject(reason))
+    }
+
+    fn admit(&self, job: Work, observed: Option<(RequestId, usize)>) -> Result<(), Rejection> {
+        let gate = self
+            .0
+            .admission
+            .lock()
+            .map_err(|_| Rejection::WritesUnavailable)?;
+        if self.is_stopping() || (matches!(job, Work::Set(_)) && self.0.disabled.load(Acquire)) {
+            return Err(Rejection::WritesUnavailable);
+        }
+        let tx = gate.as_ref().ok_or(Rejection::WritesUnavailable)?;
+        if let Err(error) = tx.try_send(job) {
+            drop(gate);
+            return Err(match error {
+                TrySendError::Full(_) => Rejection::Busy,
+                TrySendError::Disconnected(_) => Rejection::WritesUnavailable,
+            });
+        }
+        if let Some((id, bytes)) = observed {
+            self.0
+                .faults
+                .event("queued_admission", id.connection, id.request, bytes);
+        }
+        Ok(())
     }
 
     pub fn is_stopping(&self) -> bool {

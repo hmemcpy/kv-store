@@ -116,7 +116,8 @@ impl History {
     /// Check completed calls on one tenant/key up to the supplied recovery or
     /// observation boundary. Only unknown SETs use `unknown_until_ns`; their
     /// wire completion remains unchanged in `events`. The caller must finish
-    /// recording outstanding calls before invoking this method.
+    /// recording outstanding calls before invoking this method. Failed reads
+    /// remain in `events` but cannot constrain a value or mutate state.
     pub fn check_key(
         &self,
         tenant: u64,
@@ -134,6 +135,7 @@ impl History {
         }) {
             let call = match (event.command, event.outcome) {
                 (Command::Get(_), Outcome::Read(value)) => ModelCall::Get(value),
+                (Command::Get(_), Outcome::ReadFailed) => continue,
                 (Command::Set(_, value), outcome) => ModelCall::Set {
                     value,
                     outcome: match outcome {
@@ -143,7 +145,7 @@ impl History {
                         _ => return Err("invalid SET history outcome".into()),
                     },
                 },
-                _ => return Err("failed GET has no checkable result".into()),
+                _ => return Err("invalid GET history outcome".into()),
             };
             let completed = if matches!(
                 call,
@@ -172,6 +174,20 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_get_is_recorded_but_cannot_constrain_state() -> crate::Result<()> {
+        let history = History::default();
+        let call = history.begin(1, 1, Command::Get(b"k".to_vec()));
+        history.finish(call, None)?;
+        assert_eq!(
+            history.events()?.first().ok_or("missing GET")?.outcome,
+            Outcome::ReadFailed
+        );
+        assert!(history.check_key(1, b"k", Some(b"old"), Some(Some(b"old")), history.now_ns())?);
+        assert!(!history.check_key(1, b"k", Some(b"old"), Some(None), history.now_ns())?);
+        Ok(())
+    }
 
     #[test]
     fn only_unknown_set_can_first_take_effect_during_replay() -> crate::Result<()> {

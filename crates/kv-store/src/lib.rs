@@ -23,7 +23,10 @@
 
 mod disk;
 mod engine;
+mod experiment;
 mod format;
+mod map;
+mod queue;
 mod resp;
 mod server;
 mod support;
@@ -31,14 +34,18 @@ mod writer;
 
 pub use engine::{Engine, ReadLease, Store};
 pub use resp::{DecodeError, Decoder, Reply, RequestId};
+#[cfg(feature = "transport-experiments")]
+pub use resp::{RawCommand, RawDecoder};
 pub use server::run;
+#[cfg(feature = "experiments")]
+pub use server::run_experiment;
 use std::{fmt, sync::Arc};
 pub use support::{Config, Reservation, WireLimits};
 
 pub(crate) const MAX_KEY: usize = 1 << 20;
 pub(crate) const MAX_VALUE: usize = 64 << 20;
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(Vec<u8>);
 
 #[derive(Debug, PartialEq, Eq)]

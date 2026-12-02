@@ -29,3 +29,25 @@ The harness bounds process and hook waits to 10 seconds and uses socket deadline
 `kv_validation::Server::start` accepts a binary, data directory, optional control directory, and extra CLI arguments. It checks loopback readiness, exposes the bound address and PID, and can send orderly shutdown separately from process kill. `TestDir` owns a disposable directory. `Controls` arms and releases faults and observes ordered events. `Client` has typed GET/SET and raw `send`, `peek`, and `read_reply`; leave a reply unread to model a slow reader or combine command frames for a pipeline. Keep the client deadline and the server's tested deadline distinct.
 
 `History::request` records a round trip; use `begin`/`finish` for pipelined calls and lost replies. An event records tenant, connection, wire invocation/completion timestamps, and outcome. `History::check_key` checks one tenant/key and propagates the independent checker's search limits as errors. The supplied end-of-observation or recovery boundary extends *only* uncertain SETs. A wire error or timeout may arrive before an accepted SET finishes, or the effect may first appear in replay. Definite replies and GETs retain actual completion times. These per-key checks complement, not replace, the queue order, batch-prefix, and recovery assertions.
+
+## Comparison correctness
+
+`kv-compare` runs the correctness fixtures for [the comparison matrix](comparison-matrix.md). Use fault-enabled server binaries. The ordinary blocking server provides the reference for most rows. When a fixture needs an experimental listener, hook, metric, storage format, or transport, it uses the corresponding experimental binary in `baseline` mode.
+
+```sh
+cargo build --locked -p kv-validation --bins
+cargo build --locked -p kv-store --features fault-injection --bin kv-server
+cargo build --locked -p kv-store --features experiments,fault-injection --bin kv-experiment
+cargo build --locked -p kv-tokio-server --features fault-injection,transport-experiments --bins
+target/debug/kv-compare --list
+target/debug/kv-compare --row A15 --baseline target/debug/kv-server \
+  --tokio-experiment target/debug/kv-tokio-experiment --output a15-correctness
+target/debug/kv-compare --baseline target/debug/kv-server \
+  --experiment target/debug/kv-experiment --storage-experiment target/debug/kv-experiment \
+  --tokio target/debug/kv-tokio-server --tokio-experiment target/debug/kv-tokio-experiment \
+  --historical-server /path/to/kv-server-at-6ad7092 --output comparison-correctness
+```
+
+Repeat `--row` to select rows, or omit it to run all rows. `--baseline-only` skips alternatives and records them as `MISSING`. The historical server must be built separately from `6ad709238830ed93f161b5e16146a2d0dc1068cb`; S08 verifies and saves the v1 files it actually emits. The output directory must not already exist.
+
+Read `results.tsv` for the per-arm verdict, then open the row and arm directories for request histories, hook events, startup and restart observations, and any metrics the fixture collects. Large byte strings are summarized in the saved history; the live checker uses the full bytes. `COUNTEREXAMPLE` means the fixture observed the alternative's specified weaker guarantee and passed its controls. Unexpected replies, missed required hooks, and failed checks are `FAIL`, not an expected counterexample. `EQUIVALENT` means the fixture's assertions held, not that the designs have identical performance or have been proved equivalent. S13's certificate arm is explicitly optional and deferred. Run the matched loads in [the benchmark guide](benchmarks.md) separately before drawing performance conclusions.

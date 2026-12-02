@@ -16,6 +16,8 @@ pub enum Scenario {
     DeleteBeforeCompactionIsDurable,
     LogDefiniteRejection,
     AppendBeforeTailRepairIsDurable,
+    ProcessRestart,
+    ProcessRestartWithoutActiveSync,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -369,6 +371,23 @@ fn recover(image: &BTreeMap<Name, &[u8]>) -> (Option<u8>, Recovered) {
     }
 }
 
+impl Disk {
+    // Process exit leaves the kernel's live names and issued bytes readable.
+    // Unlike from_crash, replaying this view does not change what is stable.
+    fn replay_live(&self) -> Result<Replay, FixtureError> {
+        let image = self
+            .live
+            .iter()
+            .map(|(&name, &id)| {
+                let file = self.files.get(id).ok_or(FixtureError)?;
+                Ok((name, file.issued.as_slice()))
+            })
+            .collect::<Result<_, FixtureError>>()?;
+        let (_, replay) = recover(&image);
+        replay.map(|(replay, _)| replay).map_err(|_| FixtureError)
+    }
+}
+
 #[derive(Default)]
 struct Run {
     disk: Disk,
@@ -514,9 +533,65 @@ const fn write(id: u8, tenant: u8, key: u8, value: u8) -> Write {
     }
 }
 
+fn process_restart(sync_active: bool) -> Result<Vec<Boundary>, FixtureError> {
+    let mut boundaries = Vec::new();
+    for rollover in [false, true] {
+        let mut run = Run::default();
+        let active = Name::Segment(1);
+        run.segment(1)?;
+        let old = write(1, 1, 1, 10);
+        run.append(1, old)?;
+        run.disk.sync_file(active)?;
+        run.disk.sync_directory();
+        run.manifest(1, 1, &[])?;
+        run.disk.sync_file(Name::ManifestTemp)?;
+        run.disk.rename(Name::ManifestTemp, Name::Manifest)?;
+        run.disk.sync_directory();
+        run.publish(old);
+        run.acknowledged.push(old);
+
+        run.append(1, write(2, 1, 1, 11))?;
+        run.visible.clear(); // The old process is gone; the new one is not ready.
+        let replay = run.disk.replay_live()?;
+        if replay.active_tail_bytes != 0 {
+            return Err(FixtureError);
+        }
+        if sync_active {
+            run.disk.sync_file(active)?;
+        }
+
+        if rollover {
+            let sealed_len =
+                u8::try_from(run.disk.file_mut(active)?.issued.len()).map_err(|_| FixtureError)?;
+            run.segment(2)?;
+            run.disk.sync_file(Name::Segment(2))?;
+            run.disk.sync_directory();
+            run.manifest(2, 2, &[[1, sealed_len]])?;
+            run.disk.sync_file(Name::ManifestTemp)?;
+            run.disk.rename(Name::ManifestTemp, Name::Manifest)?;
+            run.boundary("process restart rollover renamed, directory not synced")?;
+            run.disk.sync_directory();
+            run.boundary("process restart rollover stable, before readiness")?;
+        } else {
+            for restored in replay.values.into_values() {
+                run.publish(restored);
+            }
+            run.boundary("process restart ready, no tail to trim")?;
+        }
+        boundaries.extend(run.boundaries);
+    }
+    Ok(boundaries)
+}
+
 /// Enumerate distinguishable crash results at every scripted boundary. A model
 /// violation is returned in the report; an error means the fixture itself failed.
 pub fn run_scenario(scenario: Scenario) -> Result<Vec<Boundary>, FixtureError> {
+    if matches!(
+        scenario,
+        Scenario::ProcessRestart | Scenario::ProcessRestartWithoutActiveSync
+    ) {
+        return process_restart(scenario == Scenario::ProcessRestart);
+    }
     let mut run = Run::default();
     run.segment(1)?;
     run.disk.sync_file(Name::Segment(1))?;

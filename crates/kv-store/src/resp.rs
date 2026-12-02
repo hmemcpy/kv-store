@@ -35,14 +35,153 @@ impl std::error::Error for DecodeError {}
 /// One RESP2 frame. Transport code reads into the destination given by
 /// `read_target` and reports bytes received with `advance`. It may buffer
 /// bytes outside the decoder using a small fixed-capacity transport buffer.
-pub struct Decoder {
+pub struct Decoder(Frame<Typed>);
+
+impl Decoder {
+    pub(crate) fn new(store: Store, id: RequestId, limits: WireLimits) -> Self {
+        Self(Frame::new(store, id, limits))
+    }
+
+    pub fn read_target(&mut self) -> &mut [u8] {
+        self.0.read_target()
+    }
+
+    pub fn advance(&mut self, read: usize) -> Result<Option<Command>, DecodeError> {
+        self.0.advance(read)
+    }
+
+    /// EOF between frames is clean. EOF inside a frame is a rejection.
+    /// Transport shutdown is not EOF from the client and should skip this.
+    pub fn eof(&mut self) -> Option<DecodeError> {
+        self.0.eof()
+    }
+
+    pub fn into_reservation(self) -> Reservation {
+        self.0.reservation
+    }
+}
+
+/// Experimental RESP output whose payloads still need typed validation.
+#[cfg(feature = "transport-experiments")]
+pub enum RawCommand {
+    Get { key: Vec<u8> },
+    Set { key: Vec<u8>, value: Vec<u8> },
+}
+
+/// Experimental decoder with identical framing limits and byte accounting.
+#[cfg(feature = "transport-experiments")]
+pub struct RawDecoder(Frame<Raw>);
+
+#[cfg(feature = "transport-experiments")]
+impl Store {
+    pub fn raw_decoder(&self, id: RequestId) -> RawDecoder {
+        // Reuse the supported decoder's initial limits and reservation.
+        let Frame {
+            store,
+            id,
+            reservation,
+            limits,
+            remaining,
+            state,
+            header_byte,
+            suffix,
+            started,
+            ..
+        } = self.decoder(id).0;
+        RawDecoder(Frame {
+            store,
+            id,
+            reservation,
+            limits,
+            remaining,
+            state,
+            stage: Stage::Array,
+            header_byte,
+            suffix,
+            started,
+        })
+    }
+}
+
+#[cfg(feature = "transport-experiments")]
+impl RawDecoder {
+    pub fn read_target(&mut self) -> &mut [u8] {
+        self.0.read_target()
+    }
+
+    pub fn advance(&mut self, read: usize) -> Result<Option<RawCommand>, DecodeError> {
+        self.0.advance(read)
+    }
+
+    pub fn eof(&mut self) -> Option<DecodeError> {
+        self.0.eof()
+    }
+
+    pub fn into_reservation(self) -> Reservation {
+        self.0.reservation
+    }
+}
+
+trait Boundary {
+    type Key;
+    type Command;
+
+    fn key(bytes: Vec<u8>) -> Result<Self::Key, Rejection>;
+    fn get(key: Self::Key) -> Self::Command;
+    fn set(key: Self::Key, value: Vec<u8>) -> Result<Self::Command, Rejection>;
+}
+
+struct Typed;
+
+impl Boundary for Typed {
+    type Key = Key;
+    type Command = Command;
+
+    fn key(bytes: Vec<u8>) -> Result<Key, Rejection> {
+        Key::new(bytes)
+    }
+
+    fn get(key: Key) -> Command {
+        Command::Get { key }
+    }
+
+    fn set(key: Key, value: Vec<u8>) -> Result<Command, Rejection> {
+        Ok(Command::Set {
+            key,
+            value: Value::new(value)?,
+        })
+    }
+}
+
+#[cfg(feature = "transport-experiments")]
+struct Raw;
+
+#[cfg(feature = "transport-experiments")]
+impl Boundary for Raw {
+    type Key = Vec<u8>;
+    type Command = RawCommand;
+
+    fn key(bytes: Vec<u8>) -> Result<Vec<u8>, Rejection> {
+        Ok(bytes)
+    }
+
+    fn get(key: Vec<u8>) -> RawCommand {
+        RawCommand::Get { key }
+    }
+
+    fn set(key: Vec<u8>, value: Vec<u8>) -> Result<RawCommand, Rejection> {
+        Ok(RawCommand::Set { key, value })
+    }
+}
+
+struct Frame<B: Boundary> {
     store: Store,
     id: RequestId,
     reservation: Reservation,
     limits: WireLimits,
     remaining: usize,
     state: State,
-    stage: Stage,
+    stage: Stage<B::Key>,
     header_byte: u8,
     suffix: [u8; 2],
     started: bool,
@@ -55,12 +194,12 @@ enum State {
     Done,
 }
 
-enum Stage {
+enum Stage<K> {
     Array,
     Name { remaining: usize },
     GetKey,
     SetKey,
-    SetValue(Key),
+    SetValue(K),
     Unsupported { remaining: usize },
 }
 
@@ -117,8 +256,8 @@ impl Header {
     }
 }
 
-impl Decoder {
-    pub(crate) fn new(store: Store, id: RequestId, limits: WireLimits) -> Self {
+impl<B: Boundary> Frame<B> {
+    fn new(store: Store, id: RequestId, limits: WireLimits) -> Self {
         Self {
             reservation: store.reserve(),
             store,
@@ -133,7 +272,7 @@ impl Decoder {
         }
     }
 
-    pub fn read_target(&mut self) -> &mut [u8] {
+    fn read_target(&mut self) -> &mut [u8] {
         match &mut self.state {
             State::Header(_) => std::slice::from_mut(&mut self.header_byte),
             State::Body { bytes, used } => &mut bytes[*used..],
@@ -142,7 +281,7 @@ impl Decoder {
         }
     }
 
-    pub fn advance(&mut self, read: usize) -> Result<Option<Command>, DecodeError> {
+    fn advance(&mut self, read: usize) -> Result<Option<B::Command>, DecodeError> {
         if read == 0 {
             return Ok(None);
         }
@@ -151,9 +290,7 @@ impl Decoder {
             .inspect_err(|error| self.store.record_transport_rejection(error.reason))
     }
 
-    /// EOF between frames is clean. EOF inside a frame is a rejection.
-    /// Transport shutdown is not EOF from the client and should skip this.
-    pub fn eof(&mut self) -> Option<DecodeError> {
+    fn eof(&mut self) -> Option<DecodeError> {
         if !self.started || matches!(self.state, State::Done) {
             return None;
         }
@@ -163,11 +300,7 @@ impl Decoder {
         Some(Rejection::InvalidRequest.into())
     }
 
-    pub fn into_reservation(self) -> Reservation {
-        self.reservation
-    }
-
-    fn accept(&mut self, read: usize) -> Result<Option<Command>, DecodeError> {
+    fn accept(&mut self, read: usize) -> Result<Option<B::Command>, DecodeError> {
         if read > self.read_target().len() {
             self.state = State::Done;
             return Err(Rejection::InvalidRequest.into());
@@ -251,7 +384,7 @@ impl Decoder {
         Ok(None)
     }
 
-    fn next_header(&mut self, stage: Stage) -> Result<(), DecodeError> {
+    fn next_header(&mut self, stage: Stage<B::Key>) -> Result<(), DecodeError> {
         // The shortest remaining bulk frame is six bytes: $0\r\n\r\n.
         if self.remaining < 6 {
             return Err(Rejection::TooLarge.into());
@@ -261,7 +394,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn complete_bulk(&mut self, body: Vec<u8>) -> Result<Option<Command>, DecodeError> {
+    fn complete_bulk(&mut self, body: Vec<u8>) -> Result<Option<B::Command>, DecodeError> {
         match std::mem::replace(&mut self.stage, Stage::Array) {
             Stage::Name { remaining: 1 } if body.eq_ignore_ascii_case(b"GET") => {
                 self.next_header(Stage::GetKey)?
@@ -280,18 +413,9 @@ impl Decoder {
                     remaining: remaining - 1,
                 })?
             }
-            Stage::GetKey => {
-                return Ok(Some(Command::Get {
-                    key: Key::new(body)?,
-                }));
-            }
-            Stage::SetKey => self.next_header(Stage::SetValue(Key::new(body)?))?,
-            Stage::SetValue(key) => {
-                return Ok(Some(Command::Set {
-                    key,
-                    value: Value::new(body)?,
-                }));
-            }
+            Stage::GetKey => return Ok(Some(B::get(B::key(body)?))),
+            Stage::SetKey => self.next_header(Stage::SetValue(B::key(body)?))?,
+            Stage::SetValue(key) => return Ok(Some(B::set(key, body)?)),
             Stage::Array => return Err(Rejection::InvalidRequest.into()),
         }
         Ok(None)

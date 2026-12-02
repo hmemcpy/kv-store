@@ -20,14 +20,14 @@ Install Rust 1.91.1 with rustfmt and Clippy, or run `bash .agents/setup` in a fr
 bash scripts/check.sh
 ```
 
-This runs compiler, formatting, lint, unit and compile-fail tests, all 20 subprocess scenarios against each TCP layer, rejection of fault controls in normal builds, and a small paired benchmark-driver check. The small benchmark run is a functionality check, not performance evidence.
+This runs compiler, formatting, lint, unit and compile-fail tests, all 20 subprocess scenarios against each TCP layer, the 28-row comparison correctness suite, rejection of fault controls in normal builds, and a small paired benchmark-driver check. The optional authenticated S13 alternative is deferred. The small benchmark run is a functionality check, not performance evidence. The comparison suite builds the genuine historical writer from commit `6ad7092`; use a full Git checkout, not a shallow clone.
 
 Run either server with a new empty data directory:
 
 ```sh
-cargo run --release -p kv-store -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1
+cargo run --release -p kv-store --bin kv-server -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1
 # Or use the same storage engine with Tokio connections:
-cargo run --release -p kv-tokio-server -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1
+cargo run --release -p kv-tokio-server --bin kv-tokio-server -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1
 ```
 
 Run only one owner of a data directory. Type `shutdown` on the server's stdin for orderly draining. The server prints its bound address after durable initialization and recovery. See [storage format and options](docs/storage-format.md), [subprocess validation](docs/validation.md), and [benchmark method](docs/benchmarks.md).

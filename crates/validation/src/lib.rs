@@ -4,6 +4,7 @@
 mod client;
 mod history;
 mod process;
+pub mod v1_fixture;
 
 pub use client::{Client, Command, Reply};
 pub use history::{Call, Event, History, Outcome};

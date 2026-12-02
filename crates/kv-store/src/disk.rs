@@ -1,6 +1,7 @@
 use crate::{
     format::{
-        self, Generation, Manifest, Record, SEGMENT_HEADER, Sealed, SegmentId, VerifiedRecord,
+        self, Generation, Manifest, Record, RecordFormat, SEGMENT_HEADER, Sealed, SegmentId,
+        VerifiedRecord,
     },
     support::Faults,
 };
@@ -16,11 +17,61 @@ const MANIFEST_TEMP: &str = "MANIFEST.tmp";
 const LOCK_NAME: &str = "LOCK";
 pub(crate) const COMPACTION_TEMP: &str = "compaction.tmp";
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StoragePolicy {
+    format: RecordFormat,
+    dispatch_old: bool,
+    checksums_only_sealed: bool,
+    strict_tail: bool,
+    filename_scan: bool,
+    unprotected: bool,
+}
+
+impl StoragePolicy {
+    #[cfg(feature = "experiments")]
+    pub(crate) fn from_experiment(experiment: crate::experiment::Experiment) -> Self {
+        use crate::experiment::Experiment;
+        let mut policy = Self::default();
+        match experiment {
+            Experiment::TrailingChecksum => policy.format = RecordFormat::TrailingChecksum,
+            Experiment::LengthOnly => policy.format = RecordFormat::LengthOnly,
+            Experiment::ChecksumsOnlySealed => policy.checksums_only_sealed = true,
+            Experiment::StrictTail => policy.strict_tail = true,
+            Experiment::FilenameScan => policy.filename_scan = true,
+            Experiment::VersionDispatch => {
+                policy.format = RecordFormat::V2;
+                policy.dispatch_old = true;
+            }
+            Experiment::LatestOnly => policy.format = RecordFormat::V2,
+            Experiment::Unprotected => policy.unprotected = true,
+            _ => {}
+        }
+        policy
+    }
+
+    pub(crate) fn record_format(self) -> RecordFormat {
+        self.format
+    }
+
+    fn decoder(self, file: RecordFormat) -> io::Result<RecordFormat> {
+        if self.dispatch_old && file == RecordFormat::V1 {
+            return Ok(RecordFormat::V1);
+        }
+        if file != self.format {
+            return Err(format::invalid(
+                "unsupported segment version for selected policy",
+            ));
+        }
+        Ok(self.format)
+    }
+}
+
 pub(crate) struct Directory {
     path: PathBuf,
     handle: File,
     _lock: File,
     new_lock: bool,
+    policy: StoragePolicy,
 }
 
 // A sealed reference is replay-only; the sole active handle can append. An
@@ -87,7 +138,7 @@ impl Directory {
         fs::canonicalize(path)
     }
 
-    pub(crate) fn lock(path: PathBuf) -> io::Result<Self> {
+    pub(crate) fn lock(path: PathBuf, policy: StoragePolicy) -> io::Result<Self> {
         let handle = File::open(&path)?;
         let lock_path = path.join(LOCK_NAME);
         match fs::symlink_metadata(&lock_path) {
@@ -110,13 +161,16 @@ impl Directory {
             ),
             Err(e) => return Err(e),
         };
-        lock.try_lock()
-            .map_err(|e| io::Error::other(format!("cannot own data directory: {e}")))?;
+        if !policy.unprotected {
+            lock.try_lock()
+                .map_err(|e| io::Error::other(format!("cannot own data directory: {e}")))?;
+        }
         Ok(Self {
             path,
             handle,
             _lock: lock,
             new_lock,
+            policy,
         })
     }
 
@@ -126,13 +180,16 @@ impl Directory {
     pub(crate) fn temp_path(&self) -> PathBuf {
         self.path.join(COMPACTION_TEMP)
     }
+    pub(crate) fn record_format(&self) -> RecordFormat {
+        self.policy.record_format()
+    }
 
     pub(crate) fn create_active(&self, id: SegmentId) -> io::Result<Active> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(self.path.join(segment_name(id)))?;
-        format::write_segment_header(&mut file, id)?;
+        format::write_segment_header(&mut file, id, self.record_format())?;
         file.sync_all()?;
         self.sync()?;
         Ok(Active {
@@ -185,49 +242,87 @@ impl Directory {
         Ok(bytes)
     }
 
-    pub(crate) fn recover(
-        &self,
-        mut apply: impl FnMut(VerifiedRecord) -> io::Result<()>,
-    ) -> io::Result<(Manifest, Active, u64)> {
+    fn read_manifest(&self) -> io::Result<Option<Manifest>> {
         let path = self.path.join(MANIFEST_NAME);
         let file = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => File::open(path)?,
             Ok(_) => return Err(format::invalid("MANIFEST is not a regular file")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if !self.new_lock {
-                    return Err(format::invalid(
-                        "missing manifest in existing data directory",
-                    ));
-                }
-                for entry in fs::read_dir(&self.path)? {
-                    if entry?.file_name() != LOCK_NAME {
-                        return Err(format::invalid(
-                            "missing manifest in nonempty data directory",
-                        ));
-                    }
-                }
-                let id = SegmentId(1);
-                let active = self.create_active(id)?;
-                let manifest = Manifest {
-                    generation: Generation(1),
-                    high_water: id,
-                    active: id,
-                    sealed: Vec::new(),
-                };
-                self.install(&manifest, None)?;
-                return Ok((manifest, active, SEGMENT_HEADER as u64));
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
         let mut bytes = Vec::new();
         file.take(format::MAX_MANIFEST as u64 + 1)
             .read_to_end(&mut bytes)?;
-        let mut manifest = format::parse_manifest(&bytes)?;
-        for &sealed in &manifest.sealed {
+        format::parse_manifest(&bytes).map(Some)
+    }
+
+    fn discover_segments(&self) -> io::Result<Option<Manifest>> {
+        let mut segments = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if let Some(id) = entry.file_name().to_str().and_then(segment_id) {
+                if !entry.file_type()?.is_file() {
+                    return Err(format::invalid("segment is not a regular file"));
+                }
+                segments.push(Sealed {
+                    id,
+                    len: entry.metadata()?.len(),
+                });
+            }
+        }
+        segments.sort_unstable_by_key(|s| s.id);
+        // The guessed manifest lives in memory for writer bookkeeping. The
+        // actual MANIFEST is still written at normal writer hooks but does not
+        // participate in startup selection for this experiment.
+        Ok(segments.pop().map(|active| Manifest {
+            generation: Generation(1),
+            high_water: active.id,
+            active: active.id,
+            sealed: segments,
+        }))
+    }
+
+    pub(crate) fn recover(
+        &self,
+        mut apply: impl FnMut(VerifiedRecord) -> io::Result<()>,
+    ) -> io::Result<(Manifest, Active, u64)> {
+        let selected = if self.policy.filename_scan {
+            self.discover_segments()?
+        } else {
+            self.read_manifest()?
+        };
+        let Some(mut manifest) = selected else {
+            if !self.new_lock {
+                return Err(format::invalid(
+                    "missing manifest in existing data directory",
+                ));
+            }
+            for entry in fs::read_dir(&self.path)? {
+                if entry?.file_name() != LOCK_NAME {
+                    return Err(format::invalid(
+                        "missing manifest in nonempty data directory",
+                    ));
+                }
+            }
+            let id = SegmentId(1);
+            let active = self.create_active(id)?;
+            let manifest = Manifest {
+                generation: Generation(1),
+                high_water: id,
+                active: id,
+                sealed: Vec::new(),
+            };
+            self.install(&manifest, None)?;
+            return Ok((manifest, active, SEGMENT_HEADER as u64));
+        };
+        for sealed in &mut manifest.sealed {
             let mut replay = self.open_replay(sealed.id, Some(sealed.len))?;
             while let Some(record) = replay.next(usize::MAX)? {
                 apply(record)?;
             }
+            // Match physical disk accounting in the policy that accepted a
+            // different length; this does not rewrite the on-disk manifest.
+            sealed.len = replay.position;
         }
         let mut replay = self.open_replay(manifest.active, None)?;
         while let Some(record) = replay.next(usize::MAX)? {
@@ -239,9 +334,11 @@ impl Directory {
             .open(self.path.join(segment_name(manifest.active)))?;
         if replay.remaining != 0 {
             file.set_len(len)?;
-            file.sync_all()?;
         }
-        let active = Active {
+        // A process restart can replay complete, unsynced bytes from the OS
+        // cache. Make that state durable before serving reads or sealing it.
+        file.sync_all()?;
+        let mut active = Active {
             id: manifest.active,
             len,
             file,
@@ -274,10 +371,28 @@ impl Directory {
             fs::remove_file(orphan)?;
         }
         self.sync()?;
+
+        if replay.format != self.record_format() {
+            // Only VersionDispatch permits an older active layout. Seal its
+            // recovered (and repaired) bytes; never write V2 bytes into V1.
+            let id = manifest
+                .high_water
+                .0
+                .checked_add(1)
+                .map(SegmentId)
+                .ok_or_else(|| format::invalid("segment identity exhausted"))?;
+            let next = self.create_active(id)?;
+            manifest.sealed.push(active.seal());
+            manifest.active = id;
+            manifest.high_water = id;
+            manifest.generation = next_generation(manifest.generation)?;
+            self.install(&manifest, None)?;
+            active = next;
+        }
         let disk_bytes = manifest
             .sealed
             .iter()
-            .try_fold(len, |sum, s| sum.checked_add(s.len))
+            .try_fold(active.len(), |sum, s| sum.checked_add(s.len))
             .ok_or_else(|| format::invalid("log byte count overflow"))?;
         Ok((manifest, active, disk_bytes))
     }
@@ -290,17 +405,22 @@ impl Directory {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         if let Some(exact) = exact_len
+            && !self.policy.checksums_only_sealed
             && len != exact
         {
             return Err(format::invalid("sealed segment length mismatch"));
         }
         let mut reader = BufReader::new(file);
-        format::read_segment_header(&mut reader, id)?;
+        let record_format = self
+            .policy
+            .decoder(format::read_segment_header(&mut reader, id)?)?;
         Ok(Replay {
             reader,
             remaining: len - SEGMENT_HEADER as u64,
             position: SEGMENT_HEADER as u64,
             sealed: exact_len.is_some(),
+            format: record_format,
+            strict_tail: self.policy.strict_tail,
         })
     }
 }
@@ -316,6 +436,8 @@ pub(crate) struct Replay {
     remaining: u64,
     position: u64,
     sealed: bool,
+    format: RecordFormat,
+    strict_tail: bool,
 }
 
 impl Replay {
@@ -323,10 +445,18 @@ impl Replay {
         if self.remaining == 0 {
             return Ok(None);
         }
-        match format::read_record(&mut self.reader, self.remaining, scratch_budget)? {
+        match format::read_record(
+            &mut self.reader,
+            self.format,
+            self.remaining,
+            scratch_budget,
+        )? {
             Record::ShortTail if self.sealed => {
                 Err(format::invalid("incomplete record in sealed segment"))
             }
+            Record::ShortTail if self.strict_tail => Err(format::invalid(
+                "incomplete record in active segment (strict-tail)",
+            )),
             Record::ShortTail => Ok(None),
             Record::Verified(record) => {
                 let bytes = record.encoded_len() as u64;

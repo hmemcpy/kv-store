@@ -1,6 +1,6 @@
 use crate::{
-    MAX_KEY, MAX_VALUE, Rejection, TenantId,
-    format::{RECORD_OVERHEAD, SEGMENT_HEADER},
+    MAX_KEY, MAX_VALUE, Rejection, TenantId, disk::StoragePolicy, experiment::Experiment,
+    format::SEGMENT_HEADER,
 };
 use std::{
     io,
@@ -15,6 +15,11 @@ use std::{
 
 #[derive(Clone)]
 pub struct Config {
+    pub(crate) experiment: Experiment,
+    pub(crate) listeners: Vec<(TenantId, SocketAddr)>,
+    pub(crate) batch_window: Duration,
+    pub(crate) background_sync: Duration,
+    pub(crate) late_percent: u64,
     pub(crate) data_dir: PathBuf,
     pub(crate) bind: SocketAddr,
     pub(crate) tenant: TenantId,
@@ -44,6 +49,20 @@ fn bad_arg(message: impl Into<String>) -> io::Error {
 
 impl Config {
     pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<Self> {
+        Self::parse_args(args, false)
+    }
+
+    #[cfg(feature = "experiments")]
+    pub(crate) fn parse_experiment(
+        args: impl IntoIterator<Item = std::ffi::OsString>,
+    ) -> io::Result<Self> {
+        Self::parse_args(args, true)
+    }
+
+    fn parse_args(
+        args: impl IntoIterator<Item = std::ffi::OsString>,
+        experimental: bool,
+    ) -> io::Result<Self> {
         let mut args = args.into_iter();
         let mut found = std::collections::HashMap::new();
         while let Some(arg) = args.next() {
@@ -81,7 +100,62 @@ impl Config {
             .ok_or_else(|| bad_arg("--data-dir is required"))?;
         let control = found.remove("--control-dir").map(PathBuf::from);
         let metrics = found.remove("--metrics-file").map(PathBuf::from);
+        let (experiment, listeners) = if experimental {
+            let name = found
+                .remove("--experiment")
+                .ok_or_else(|| bad_arg("--experiment NAME is required"))?;
+            let experiment = name
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| bad_arg("unknown experiment"))?;
+            let listeners = match found.remove("--tenant-listeners") {
+                Some(raw) => raw
+                    .to_str()
+                    .ok_or_else(|| bad_arg("invalid tenant listeners"))?
+                    .split(',')
+                    .map(|entry| {
+                        let (id, addr) = entry
+                            .split_once('=')
+                            .ok_or_else(|| bad_arg("use ID=IP:PORT for each listener"))?;
+                        let addr: SocketAddr = addr
+                            .parse()
+                            .map_err(|_| bad_arg("invalid tenant listener address"))?;
+                        if !addr.ip().is_loopback() {
+                            return Err(bad_arg("tenant listeners must be loopback"));
+                        }
+                        Ok((
+                            TenantId(
+                                id.parse()
+                                    .map_err(|_| bad_arg("invalid tenant listener ID"))?,
+                            ),
+                            addr,
+                        ))
+                    })
+                    .collect::<io::Result<Vec<_>>>()?,
+                None => Vec::new(),
+            };
+            (experiment, listeners)
+        } else {
+            (Experiment::Baseline, Vec::new())
+        };
         let config = Self {
+            experiment,
+            listeners,
+            batch_window: Duration::from_micros(if experiment == Experiment::TimedBatch {
+                opt!("--batch-window-us", 2000)
+            } else {
+                0
+            }),
+            background_sync: Duration::from_millis(if experiment == Experiment::BackgroundSync {
+                opt!("--background-sync-ms", 20)
+            } else {
+                0
+            }),
+            late_percent: if experiment == Experiment::LateCompaction {
+                opt!("--late-compaction-percent", 90)
+            } else {
+                0
+            },
             data_dir,
             control,
             metrics,
@@ -106,6 +180,24 @@ impl Config {
         };
         if let Some(name) = found.keys().next() {
             return Err(bad_arg(format!("unknown option: {name}")));
+        }
+        if (experiment == Experiment::TimedBatch
+            && (config.batch_window.is_zero() || config.batch_window > Duration::from_secs(1)))
+            || (experiment == Experiment::BackgroundSync
+                && (config.background_sync.is_zero()
+                    || config.background_sync > Duration::from_secs(60)))
+            || (experiment == Experiment::LateCompaction
+                && !(1..=100).contains(&config.late_percent))
+        {
+            return Err(bad_arg("invalid experiment timing or compaction threshold"));
+        }
+        let mut tenants = std::collections::HashSet::from([config.tenant]);
+        if config
+            .listeners
+            .iter()
+            .any(|(tenant, _)| !tenants.insert(*tenant))
+        {
+            return Err(bad_arg("each listener needs a distinct tenant ID"));
         }
         if !config.bind.ip().is_loopback() {
             return Err(bad_arg("--bind must use a loopback IP"));
@@ -133,16 +225,31 @@ impl Config {
             return Err(bad_arg("segment and disk limits must fit a segment header"));
         }
         if config.batch
-            < RECORD_OVERHEAD
+            < config.storage_policy().record_format().overhead()
                 + (config.key + config.value)
                     .min(config.request.saturating_sub(25))
-                    .min(usize::try_from(config.inflight.saturating_sub(3)).unwrap_or(usize::MAX))
+                    .min(if experiment == Experiment::CountOnly {
+                        usize::MAX
+                    } else {
+                        usize::try_from(config.inflight.saturating_sub(3)).unwrap_or(usize::MAX)
+                    })
         {
             return Err(bad_arg(
                 "--batch-bytes must fit one maximum legal SET record",
             ));
         }
         Ok(config)
+    }
+
+    pub(crate) fn storage_policy(&self) -> StoragePolicy {
+        #[cfg(feature = "experiments")]
+        {
+            StoragePolicy::from_experiment(self.experiment)
+        }
+        #[cfg(not(feature = "experiments"))]
+        {
+            StoragePolicy::default()
+        }
     }
 
     pub fn bind_addr(&self) -> SocketAddr {
@@ -220,7 +327,37 @@ metrics!(
     recovery_ns,
     compaction_count,
     compaction_bytes,
-    compaction_ns
+    compaction_ns,
+    compaction_attempts,
+    compaction_no_space,
+    sets_during_compaction,
+    mutex_writer_submissions,
+    mutex_writer_contentions,
+    mutex_writer_lock_wait_ns,
+    command_loop_get_count,
+    command_loop_get_wait_ns,
+    get_lock_hold_ns,
+    map_write_lock_wait_ns,
+    map_write_lock_hold_ns,
+    map_assignments,
+    hash_capacity_growth_count,
+    hash_capacity_added_slots,
+    get_copied_bytes,
+    read_retained_bytes,
+    peak_read_retained_bytes,
+    snapshot_build_count,
+    snapshot_build_ns,
+    snapshot_index_entries_copied,
+    snapshot_live_generations,
+    snapshot_peak_generations,
+    snapshot_live_logical_bytes,
+    snapshot_peak_logical_bytes,
+    condvar_queue_peak_items,
+    condvar_queue_notifications,
+    early_ack_records,
+    peak_unsynced_ack_records,
+    peak_unsynced_ack_bytes,
+    max_ack_to_sync_ns
 );
 
 impl Metrics {
@@ -251,6 +388,7 @@ pub struct Reservation {
     metrics: Arc<Metrics>,
     limit: u64,
     bytes: u64,
+    read: bool,
 }
 
 impl Reservation {
@@ -259,6 +397,7 @@ impl Reservation {
             metrics,
             limit,
             bytes: 0,
+            read: false,
         }
     }
     pub fn add(&mut self, amount: usize) -> Result<(), Rejection> {
@@ -282,11 +421,28 @@ impl Reservation {
     pub(crate) fn covers(&self, metrics: &Arc<Metrics>, bytes: usize) -> bool {
         Arc::ptr_eq(&self.metrics, metrics) && self.bytes >= bytes as u64
     }
+
+    pub(crate) fn mark_read(&mut self) {
+        self.read = true;
+        let now = self
+            .metrics
+            .read_retained_bytes
+            .fetch_add(self.bytes, Relaxed)
+            + self.bytes;
+        self.metrics
+            .peak_read_retained_bytes
+            .fetch_max(now, Relaxed);
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.metrics.inflight_bytes.fetch_sub(self.bytes, Relaxed);
+        if self.read {
+            self.metrics
+                .read_retained_bytes
+                .fetch_sub(self.bytes, Relaxed);
+        }
     }
 }
 
@@ -441,18 +597,31 @@ impl Faults {
         Ok(())
     }
 
-    pub(crate) fn partial(&self) -> io::Result<Option<usize>> {
+    pub(crate) fn partial(&self) -> io::Result<Option<(usize, io::ErrorKind)>> {
         #[cfg(feature = "fault-injection")]
+        {
+            if let Some(count) = self.byte_fault("append_partial.enospc")? {
+                return Ok(Some((count, io::ErrorKind::StorageFull)));
+            }
+            if let Some(count) = self.byte_fault("append_partial.fail")? {
+                return Ok(Some((count, io::ErrorKind::Other)));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub(crate) fn byte_fault(&self, name: &str) -> io::Result<Option<usize>> {
         if let Some(control) = &self.control {
             use std::fs;
-            let path = control.dir.join("append_partial.fail");
+            let path = control.dir.join(name);
             match fs::read_to_string(&path) {
                 Ok(text) => {
                     fs::remove_file(path)?;
                     let count = text
                         .trim()
                         .parse()
-                        .map_err(|_| bad_arg("bad append_partial.fail byte count"))?;
+                        .map_err(|_| bad_arg(format!("bad {name} byte count")))?;
                     return Ok(Some(count));
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}

@@ -17,6 +17,19 @@ for binary in kv-server kv-tokio-server; do
   fi
   grep -Fq -- 'unknown option: --experiment' <<< "$output"
 done
+historical=.amp/in/orb-backup/historical-6ad7092
+mkdir -p "$historical"
+git archive 6ad709238830ed93f161b5e16146a2d0dc1068cb | tar -x -C "$historical"
+cargo build --locked --manifest-path "$historical/Cargo.toml" \
+  --target-dir "$PWD/target/historical" -p kv-store --features fault-injection --bin kv-server
+cargo run --locked -p kv-validation --bin kv-compare -- \
+  --baseline "$PWD/target/debug/kv-server" \
+  --experiment "$PWD/target/debug/kv-experiment" \
+  --storage-experiment "$PWD/target/debug/kv-experiment" \
+  --tokio "$PWD/target/debug/kv-tokio-server" \
+  --tokio-experiment "$PWD/target/debug/kv-tokio-experiment" \
+  --historical-server "$PWD/target/historical/debug/kv-server" \
+  --output ".amp/in/orb-backup/ci-comparison-$(date +%s)-$$"
 cargo build --locked -p kv-store -p kv-tokio-server --no-default-features
 for binary in kv-server kv-tokio-server; do
   if output=$("target/debug/$binary" --data-dir unused-data-dir --control-dir unused-controls 2>&1); then

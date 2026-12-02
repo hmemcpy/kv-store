@@ -1,4 +1,5 @@
 use crate::{Client, Result};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::SocketAddr;
@@ -140,6 +141,7 @@ impl Controls {
 pub struct Server {
     child: Child,
     address: Option<SocketAddr>,
+    tenants: BTreeMap<u64, SocketAddr>,
 }
 
 impl Server {
@@ -148,7 +150,7 @@ impl Server {
         data: &Path,
         control: Option<&Path>,
         args: &[&str],
-    ) -> Result<(Self, Receiver<io::Result<String>>)> {
+    ) -> Result<(Self, Receiver<io::Result<Vec<String>>>)> {
         let mut command = Command::new(binary);
         command.arg("--data-dir").arg(data);
         if !args.contains(&"--bind") {
@@ -168,15 +170,25 @@ impl Server {
         let mut server = Self {
             child: command.spawn()?,
             address: None,
+            tenants: BTreeMap::new(),
         };
+        let expected_lines = 1 + listener_ids(args)?.len();
         let stdout = server.child.stdout.take().ok_or("server stdout missing")?;
         let (tx, rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("kv-validate-stdout".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
-                let mut line = String::new();
-                let result = reader.read_line(&mut line).map(|_| line);
+                let result = (0..expected_lines)
+                    .map_while(|_| {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => None,
+                            Ok(_) => Some(Ok(line)),
+                            Err(e) => Some(Err(e)),
+                        }
+                    })
+                    .collect();
                 let _ = tx.send(result);
                 let _ = io::copy(&mut reader, &mut io::sink());
             })?;
@@ -190,7 +202,9 @@ impl Server {
         args: &[&str],
     ) -> Result<Self> {
         let (mut server, stdout) = Self::spawn(binary, data, control, args)?;
-        let line = stdout.recv_timeout(PROCESS_TIMEOUT)??;
+        let lines = stdout.recv_timeout(PROCESS_TIMEOUT)??;
+        let mut lines = lines.iter();
+        let line = lines.next().ok_or("server exited before LISTENING")?;
         let address: SocketAddr = line
             .trim_end()
             .strip_prefix("LISTENING ")
@@ -200,6 +214,24 @@ impl Server {
             return Err(format!("expected a bound loopback address, got {address}").into());
         }
         server.address = Some(address);
+        for id in listener_ids(args)? {
+            let line = lines.next().ok_or("server omitted TENANT listener")?;
+            let extra: SocketAddr = line
+                .trim_end()
+                .strip_prefix(&format!("TENANT {id} "))
+                .ok_or_else(|| format!("expected TENANT {id}, got {line:?}"))?
+                .parse()?;
+            if !extra.ip().is_loopback()
+                || extra.port() == 0
+                || extra == address
+                || server.tenants.values().any(|&existing| existing == extra)
+                || server.tenants.insert(id, extra).is_some()
+            {
+                return Err(
+                    format!("invalid or duplicate listener for tenant {id}: {extra}").into(),
+                );
+            }
+        }
         Ok(server)
     }
 
@@ -210,9 +242,9 @@ impl Server {
         args: &[&str],
     ) -> Result<()> {
         let (mut server, stdout) = Self::spawn(binary, data, control, args)?;
-        let line = stdout.recv_timeout(PROCESS_TIMEOUT)??;
-        if !line.is_empty() {
-            return Err(format!("expected refusal without readiness, got {line:?}").into());
+        let lines = stdout.recv_timeout(PROCESS_TIMEOUT)??;
+        if !lines.is_empty() {
+            return Err(format!("expected refusal without readiness, got {lines:?}").into());
         }
         let status = server.wait_exit()?;
         if status.code().is_none_or(|code| code == 0) {
@@ -229,6 +261,11 @@ impl Server {
 
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// A trusted extra fixture listener requested with `--tenant-listeners`.
+    pub fn tenant_address(&self, tenant: u64) -> Option<SocketAddr> {
+        self.tenants.get(&tenant).copied()
     }
 
     pub fn connect(&self) -> io::Result<Client> {
@@ -271,6 +308,22 @@ impl Server {
         })?;
         status.ok_or_else(|| "missing process exit status".into())
     }
+}
+
+fn listener_ids(args: &[&str]) -> Result<Vec<u64>> {
+    let Some(index) = args.iter().position(|&arg| arg == "--tenant-listeners") else {
+        return Ok(Vec::new());
+    };
+    args.get(index + 1)
+        .ok_or("missing tenant listener list")?
+        .split(',')
+        .map(|entry| {
+            let (id, _) = entry
+                .split_once('=')
+                .ok_or("missing tenant listener address")?;
+            Ok(id.parse()?)
+        })
+        .collect()
 }
 
 fn wait_until(timeout: Duration, mut ready: impl FnMut() -> io::Result<bool>) -> io::Result<()> {

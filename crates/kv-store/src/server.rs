@@ -8,11 +8,29 @@ use std::{
 };
 
 pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<()> {
-    let config = Config::parse(args)?;
-    let listener = TcpListener::bind(config.bind)?;
-    listener.set_nonblocking(true)?;
+    serve(Config::parse(args)?)
+}
+
+#[cfg(feature = "experiments")]
+pub fn run_experiment(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<()> {
+    serve(Config::parse_experiment(args)?)
+}
+
+fn serve(config: Config) -> io::Result<()> {
+    let bound = std::iter::once((config.tenant, config.bind))
+        .chain(config.listeners.iter().copied())
+        .map(|(tenant, addr)| {
+            let listener = TcpListener::bind(addr)?;
+            listener.set_nonblocking(true)?;
+            Ok((tenant, listener))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let engine = Engine::start(config.clone())?;
     let store = engine.store();
+    let listeners = bound
+        .into_iter()
+        .map(|(id, listener)| Ok((id, listener, engine.tenant_store(id)?)))
+        .collect::<io::Result<Vec<_>>>()?;
     let stdin = {
         let store = store.clone();
         thread::Builder::new()
@@ -35,11 +53,18 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<()>
     };
     {
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "LISTENING {}", listener.local_addr()?)?;
+        for (index, (tenant, listener, _)) in listeners.iter().enumerate() {
+            if index == 0 {
+                writeln!(stdout, "LISTENING {}", listener.local_addr()?)?;
+            } else {
+                writeln!(stdout, "TENANT {} {}", tenant.0, listener.local_addr()?)?;
+            }
+        }
         stdout.flush()?;
     }
     let mut workers = Vec::<Worker>::new();
     let mut next_connection = 0u64;
+    let mut next_listener = 0;
     let result = loop {
         let mut i = 0;
         while i < workers.len() {
@@ -52,30 +77,50 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<()>
         if store.is_stopping() {
             break Ok(());
         }
-        match listener.accept() {
+        let mut accepted = None;
+        for _ in 0..listeners.len() {
+            let (_, listener, tenant) = &listeners[next_listener];
+            next_listener = (next_listener + 1) % listeners.len();
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    accepted = Some(Ok((socket, tenant)));
+                    break;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(e) => {
+                    accepted = Some(Err(e));
+                    break;
+                }
+            }
+        }
+        let Some(accepted) = accepted else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        match accepted {
             Ok((socket, _)) if workers.len() == config.connections => {
                 drop(socket);
             }
-            Ok((socket, _)) if !store.is_stopping() => {
+            Ok((socket, tenant)) if !store.is_stopping() => {
                 let Some(id) = next_connection.checked_add(1) else {
                     break Err(io::Error::other("connection IDs exhausted"));
                 };
                 next_connection = id;
-                match Worker::start(socket, id, config.timeout, store.clone()) {
+                match Worker::start(socket, id, config.timeout, tenant.clone()) {
                     Ok(worker) => workers.push(worker),
                     Err(e) => eprintln!("starting connection: {e}"),
                 }
             }
             Ok(_) => break Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(2))
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => break Err(e),
         }
     };
     store.stop_admission();
-    drop(listener);
+    drop(listeners);
     for worker in &workers {
         let _ = worker.socket.shutdown(Shutdown::Read);
     }
@@ -174,7 +219,7 @@ fn connection(socket: TcpStream, id: u64, timeout: Duration, store: &Store) -> i
                     }
                     break (
                         store
-                            .get(&key)
+                            .get_owned(key)
                             .map_or_else(|reason| Reply::Error(reason.into()), Reply::Value),
                         false,
                     );

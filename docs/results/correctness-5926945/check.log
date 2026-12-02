@@ -1,0 +1,471 @@
+    Checking kv-persistence-model v0.1.0 (/home/user/workspace/kv-store/crates/persistence-model)
+    Checking kv-validation v0.1.0 (/home/user/workspace/kv-store/crates/validation)
+    Checking kv-bench v0.1.0 (/home/user/workspace/kv-store/crates/bench)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.35s
+    Checking kv-persistence-model v0.1.0 (/home/user/workspace/kv-store/crates/persistence-model)
+    Checking kv-validation v0.1.0 (/home/user/workspace/kv-store/crates/validation)
+    Checking kv-bench v0.1.0 (/home/user/workspace/kv-store/crates/bench)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.50s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.02s
+   Compiling kv-bench v0.1.0 (/home/user/workspace/kv-store/crates/bench)
+   Compiling kv-validation v0.1.0 (/home/user/workspace/kv-store/crates/validation)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.89s
+     Running unittests src/main.rs (target/debug/deps/kv_bench-58eb997b02645319)
+
+running 4 tests
+test config::tests::burst_times_do_not_drift_or_accumulate_roundoff ... ok
+test load::tests::stateless_mix_vectors_are_stable ... ok
+test config::tests::protects_harness_options_and_workload_invariants ... ok
+test report::tests::nearest_rank_includes_tail_and_labels_empty_sets ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/kv_persistence_model-eb87bc0c50b4f6e6)
+
+running 6 tests
+test history::tests::empty_is_present_and_rejection_cannot_supply_it ... ok
+test history::tests::overlaps_require_backtracking_past_both_timestamp_orders ... ok
+test history::tests::replay_only_write_can_become_effective_after_its_unknown_wire_reply ... ok
+test history::tests::ties_overlap_but_strictly_later_writes_cannot_explain_a_read ... ok
+test history::tests::unknown_can_apply_or_drop_but_not_move_or_apply_twice ... ok
+test history::tests::invalid_intervals_and_bounds_are_not_history_failures ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s
+
+     Running tests/persistence.rs (target/debug/deps/persistence-54c53ab479ab8200)
+
+running 8 tests
+test process_restart_syncs_complete_cached_records_before_serving_or_sealing ... ok
+test baseline_survives_every_boundary ... ok
+test tail_repair_survives_a_second_crash_and_preserves_the_next_acknowledged_write ... ok
+test unsynced_repair_can_mix_the_old_tail_with_the_new_append ... ok
+test unsynced_appends_include_every_byte_cut_and_only_complete_records_replay ... ok
+test either_manifest_replays_identical_data_and_the_active_overwrite_wins ... ok
+test unknown_write_may_be_replay_only_or_already_visible ... ok
+test bad_order_has_specific_counterexamples ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/kv_store-79a66aa374144c64)
+
+running 3 tests
+test format::tests::crc32c_standard_vector ... ok
+test format::tests::short_payload_requires_intact_header ... ok
+test format::tests::segment_version_selects_actual_record_layout ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/experiment.rs (target/debug/deps/kv_experiment-09a9694a2f397870)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/kv_server-d6a7fd8869fbe44a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/engine.rs (target/debug/deps/engine-e29c7fdf561ec83f)
+
+running 2 tests
+test existing_lock_without_manifest_is_not_an_empty_directory ... ok
+test read_leases_keep_old_bytes_charged_until_released ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/experiment/main.rs (target/debug/deps/kv_tokio_experiment-95fdff3f2cd46179)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/kv_tokio_server-05b26538a5fc18cf)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/kv_validation-11b37c25f613e89c)
+
+running 3 tests
+test history::tests::failed_get_is_recorded_but_cannot_constrain_state ... ok
+test client::tests::loopback_client_preserves_binary_and_pipelined_replies ... ok
+test history::tests::only_unknown_set_can_first_take_effect_during_replay ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/kv-compare/main.rs (target/debug/deps/kv_compare-db04c490a7f95d46)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/kv_validate-59bc7e8768badf56)
+
+running 1 test
+test storage::tests::fixture_checksums_match_published_crc32c_vector ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kv_persistence_model
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kv_store
+
+running 5 tests
+test crates/kv-store/src/lib.rs - (line 20) - compile fail ... ok
+test crates/kv-store/src/lib.rs - (line 8) - compile fail ... ok
+test crates/kv-store/src/lib.rs - (line 5) - compile fail ... ok
+test crates/kv-store/src/lib.rs - (line 11) - compile fail ... ok
+test crates/kv-store/src/lib.rs - (line 15) - compile fail ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests kv_validation
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/debug/deps/kv_bench-58eb997b02645319)
+
+running 4 tests
+test config::tests::burst_times_do_not_drift_or_accumulate_roundoff ... ok
+test load::tests::stateless_mix_vectors_are_stable ... ok
+test report::tests::nearest_rank_includes_tail_and_labels_empty_sets ... ok
+test config::tests::protects_harness_options_and_workload_invariants ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/kv_persistence_model-eb87bc0c50b4f6e6)
+
+running 6 tests
+test history::tests::empty_is_present_and_rejection_cannot_supply_it ... ok
+test history::tests::overlaps_require_backtracking_past_both_timestamp_orders ... ok
+test history::tests::ties_overlap_but_strictly_later_writes_cannot_explain_a_read ... ok
+test history::tests::replay_only_write_can_become_effective_after_its_unknown_wire_reply ... ok
+test history::tests::unknown_can_apply_or_drop_but_not_move_or_apply_twice ... ok
+test history::tests::invalid_intervals_and_bounds_are_not_history_failures ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s
+
+     Running tests/persistence.rs (target/debug/deps/persistence-54c53ab479ab8200)
+
+running 8 tests
+test process_restart_syncs_complete_cached_records_before_serving_or_sealing ... ok
+test baseline_survives_every_boundary ... ok
+test tail_repair_survives_a_second_crash_and_preserves_the_next_acknowledged_write ... ok
+test unsynced_repair_can_mix_the_old_tail_with_the_new_append ... ok
+test unsynced_appends_include_every_byte_cut_and_only_complete_records_replay ... ok
+test unknown_write_may_be_replay_only_or_already_visible ... ok
+test either_manifest_replays_identical_data_and_the_active_overwrite_wins ... ok
+test bad_order_has_specific_counterexamples ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/kv_store-61d76353fb39ef2b)
+
+running 3 tests
+test format::tests::crc32c_standard_vector ... ok
+test format::tests::short_payload_requires_intact_header ... ok
+test format::tests::segment_version_selects_actual_record_layout ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/kv_server-2b0e7e91d3f9bd29)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/engine.rs (target/debug/deps/engine-5105ffa1dc08f6ec)
+
+running 2 tests
+test existing_lock_without_manifest_is_not_an_empty_directory ... ok
+test read_leases_keep_old_bytes_charged_until_released ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/kv_tokio_server-23a15134f9312f3c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/kv_validation-11b37c25f613e89c)
+
+running 3 tests
+test history::tests::failed_get_is_recorded_but_cannot_constrain_state ... ok
+test client::tests::loopback_client_preserves_binary_and_pipelined_replies ... ok
+test history::tests::only_unknown_set_can_first_take_effect_during_replay ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/kv-compare/main.rs (target/debug/deps/kv_compare-db04c490a7f95d46)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/kv_validate-59bc7e8768badf56)
+
+running 1 test
+test storage::tests::fixture_checksums_match_published_crc32c_vector ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kv_persistence_model
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kv_store
+
+running 5 tests
+test crates/kv-store/src/lib.rs - (line 20) - compile fail ... ok
+test crates/kv-store/src/lib.rs - (line 15) - compile fail ... ok
+test crates/kv-store/src/lib.rs - (line 5) - compile fail ... ok
+test crates/kv-store/src/lib.rs - (line 8) - compile fail ... ok
+test crates/kv-store/src/lib.rs - (line 11) - compile fail ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests kv_validation
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.02s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running `target/debug/kv-validate --server /home/user/workspace/kv-store/target/debug/kv-server`
+PASS protocol (0.266s)
+PASS request-limits (0.075s)
+kv-server: invalid connection, queue, request, in-flight, or time limit
+kv-server: invalid connection, queue, request, in-flight, or time limit
+kv-server: --batch-bytes must fit one maximum legal SET record
+kv-server: invalid connection, queue, request, in-flight, or time limit
+kv-server: --bind must use a loopback IP
+kv-server: bad value for --tenant
+kv-server: bad value for --segment-bytes
+kv-server: unknown option: --not-a-server-option
+PASS configuration (0.025s)
+PASS connection-limit (1.236s)
+PASS slow-reader (2.029s)
+PASS inflight-limit (0.029s)
+PASS queue-and-quota-order (0.103s)
+PASS disk-budget (0.041s)
+writes disabled (append): injected partial append failure
+PASS batch-boundary (0.106s)
+PASS visibility-and-session-order (0.132s)
+PASS lost-replies (0.251s)
+kv-server: cannot own data directory: lock acquisition failed because the operation would block
+kv-server: missing manifest in nonempty data directory
+kv-server: missing manifest in existing data directory
+PASS ownership (0.040s)
+PASS crash-boundaries (0.220s)
+writes disabled (before append): injected before_append failure
+writes disabled (append): injected after_append failure
+writes disabled (before_sync): injected before_sync failure
+writes disabled (after_sync): injected after_sync failure
+writes disabled (before_publish): injected before_publish failure
+writes disabled (after_publish): injected after_publish failure
+writes disabled (append): injected partial append failure
+PASS io-failures (0.254s)
+PASS graceful-shutdown (0.041s)
+kv-server: bad record header checksum
+kv-server: bad record checksum
+kv-server: record lengths exceed format limits
+kv-server: bad record checksum
+kv-server: sealed segment length mismatch
+kv-server: sealed segment length mismatch
+kv-server: No such file or directory (os error 2)
+kv-server: No such file or directory (os error 2)
+kv-server: missing manifest in nonempty data directory
+kv-server: bad manifest checksum
+kv-server: bad segment header or checksum
+PASS corruption-and-truncation (0.068s)
+kv-server: unsupported segment version for selected policy
+kv-server: unsupported manifest version
+PASS historical-format-and-lowered-limits (0.050s)
+writes disabled (before append): injected manifest_after_rename failure
+PASS rotation-boundaries (0.130s)
+writes disabled (installing compaction): injected manifest_after_rename failure
+PASS compaction-boundaries (0.342s)
+PASS compaction-memory-budget (0.026s)
+20 scenarios passed
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running `target/debug/kv-validate --server /home/user/workspace/kv-store/target/debug/kv-tokio-server`
+PASS protocol (0.243s)
+PASS request-limits (0.061s)
+kv-tokio-server: invalid connection, queue, request, in-flight, or time limit
+kv-tokio-server: invalid connection, queue, request, in-flight, or time limit
+kv-tokio-server: --batch-bytes must fit one maximum legal SET record
+kv-tokio-server: invalid connection, queue, request, in-flight, or time limit
+kv-tokio-server: --bind must use a loopback IP
+kv-tokio-server: bad value for --tenant
+kv-tokio-server: bad value for --segment-bytes
+kv-tokio-server: unknown option: --not-a-server-option
+PASS configuration (0.029s)
+PASS connection-limit (1.213s)
+PASS slow-reader (2.196s)
+PASS inflight-limit (0.028s)
+PASS queue-and-quota-order (0.099s)
+PASS disk-budget (0.041s)
+writes disabled (append): injected partial append failure
+PASS batch-boundary (0.118s)
+PASS visibility-and-session-order (0.131s)
+PASS lost-replies (0.254s)
+kv-tokio-server: cannot own data directory: lock acquisition failed because the operation would block
+kv-tokio-server: missing manifest in nonempty data directory
+kv-tokio-server: missing manifest in existing data directory
+PASS ownership (0.045s)
+PASS crash-boundaries (0.194s)
+writes disabled (before append): injected before_append failure
+writes disabled (append): injected after_append failure
+writes disabled (before_sync): injected before_sync failure
+writes disabled (after_sync): injected after_sync failure
+writes disabled (before_publish): injected before_publish failure
+writes disabled (after_publish): injected after_publish failure
+writes disabled (append): injected partial append failure
+PASS io-failures (0.261s)
+PASS graceful-shutdown (0.046s)
+kv-tokio-server: bad record header checksum
+kv-tokio-server: bad record checksum
+kv-tokio-server: record lengths exceed format limits
+kv-tokio-server: bad record checksum
+kv-tokio-server: sealed segment length mismatch
+kv-tokio-server: sealed segment length mismatch
+kv-tokio-server: No such file or directory (os error 2)
+kv-tokio-server: No such file or directory (os error 2)
+kv-tokio-server: missing manifest in nonempty data directory
+kv-tokio-server: bad manifest checksum
+kv-tokio-server: bad segment header or checksum
+PASS corruption-and-truncation (0.083s)
+kv-tokio-server: unsupported segment version for selected policy
+kv-tokio-server: unsupported manifest version
+PASS historical-format-and-lowered-limits (0.043s)
+writes disabled (before append): injected manifest_after_rename failure
+PASS rotation-boundaries (0.106s)
+writes disabled (installing compaction): injected manifest_after_rename failure
+PASS compaction-boundaries (0.331s)
+PASS compaction-memory-budget (0.027s)
+20 scenarios passed
+   Compiling kv-store v0.1.0 (/home/user/workspace/kv-store/.amp/in/orb-backup/historical-6ad7092/crates/kv-store)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.47s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running `target/debug/kv-compare --baseline /home/user/workspace/kv-store/target/debug/kv-server --experiment /home/user/workspace/kv-store/target/debug/kv-experiment --storage-experiment /home/user/workspace/kv-store/target/debug/kv-experiment --tokio /home/user/workspace/kv-store/target/debug/kv-tokio-server --tokio-experiment /home/user/workspace/kv-store/target/debug/kv-tokio-experiment --historical-server /home/user/workspace/kv-store/target/historical/debug/kv-server --output .amp/in/orb-backup/ci-comparison-1796216626-51773`
+A01	baseline	BASELINE_PASS	fixture assertions held
+A01	mutex-writer	EQUIVALENT	correctness fixture held; performance is separate
+A02	baseline	BASELINE_PASS	fixture assertions held
+A02	command-loop	COUNTEREXAMPLE	independent GET cannot progress during a sync stall
+A03	baseline	BASELINE_PASS	fixture assertions held
+A03	mutex-map	EQUIVALENT	correctness fixture held; performance is separate
+A04	baseline	BASELINE_PASS	fixture assertions held
+A04	global-lock	EQUIVALENT	correctness fixture held; performance is separate
+A04	partitioned	EQUIVALENT	correctness fixture held; performance is separate
+A05	baseline	BASELINE_PASS	fixture assertions held
+A05	snapshot	EQUIVALENT	correctness fixture held; performance is separate
+A06	baseline	BASELINE_PASS	fixture assertions held
+A06	b-tree	EQUIVALENT	correctness fixture held; performance is separate
+A07	baseline	BASELINE_PASS	fixture assertions held
+A07	copy-values	EQUIVALENT	correctness fixture held; performance is separate
+A08	baseline	BASELINE_PASS	fixture assertions held
+A08	condvar-queue	EQUIVALENT	correctness fixture held; performance is separate
+A09	baseline	BASELINE_PASS	fixture assertions held
+A09	count-only	COUNTEREXAMPLE	accepted overlapping payloads beyond the baseline byte budget
+A10	baseline	BASELINE_PASS	fixture assertions held
+A10	tokio	EQUIVALENT	correctness fixture held; performance is separate
+writes disabled (before_sync): injected before_sync failure
+A11	baseline	BASELINE_PASS	fixture assertions held
+writes disabled (before_sync): injected before_sync failure
+A11	sync-each	EQUIVALENT	correctness fixture held; performance is separate
+writes disabled (before_sync): injected before_sync failure
+A11	timed-batch	EQUIVALENT	correctness fixture held; performance is separate
+A12	baseline	BASELINE_PASS	fixture assertions held
+A12	coalesced	EQUIVALENT	correctness fixture held; performance is separate
+writes disabled (before_sync): injected before_sync failure
+A13	baseline	BASELINE_PASS	fixture assertions held
+writes disabled (before_sync): injected before_sync failure
+A13	publish-before-sync	COUNTEREXAMPLE	GET exposed unsynced value; model can discard its bytes
+A14	baseline	BASELINE_PASS	fixture assertions held
+A14	background-sync	COUNTEREXAMPLE	wire acknowledged an unsynced write; model admits its acknowledged loss
+A15	baseline	BASELINE_PASS	fixture assertions held
+A15	concurrent-dispatch	COUNTEREXAMPLE	same-session GET completed first with old bytes; fenced control preserved order
+kv-server: bad record header checksum
+writes disabled (append): injected partial append failure
+S01	baseline	BASELINE_PASS	fixture assertions held
+writes disabled (append): injected partial append failure
+S01	trailing-checksum	COUNTEREXAMPLE	in-cap corrupt length discarded an acknowledged complete record
+kv-server: bad record checksum
+S02	baseline	BASELINE_PASS	fixture assertions held
+S02	length-only	COUNTEREXAMPLE	flipped payload byte was returned as a valid value
+kv-server: sealed segment length mismatch
+kv-server: sealed segment length mismatch
+S03	baseline	BASELINE_PASS	fixture assertions held
+kv-experiment: incomplete record in sealed segment
+S03	checksums-only-sealed	COUNTEREXAMPLE	sealed whole-record loss escaped individual record checksums
+writes disabled (append): injected partial append failure
+writes disabled (append): injected partial append failure
+kv-server: bad record checksum
+S04	baseline	BASELINE_PASS	fixture assertions held
+writes disabled (append): injected partial append failure
+kv-experiment: incomplete record in active segment (strict-tail)
+kv-experiment: incomplete record in active segment (strict-tail)
+writes disabled (append): injected partial append failure
+kv-experiment: incomplete record in active segment (strict-tail)
+kv-experiment: incomplete record in active segment (strict-tail)
+kv-experiment: bad record checksum
+S04	strict-tail	COUNTEREXAMPLE	short active tail requires manual repair before startup
+kv-server: No such file or directory (os error 2)
+S05	baseline	BASELINE_PASS	fixture assertions held
+S05	filename-scan	COUNTEREXAMPLE	orphan bytes replayed and missing listed bytes were silently lost
+S06	baseline	BASELINE_PASS	fixture assertions held
+S06	paused-rewrite	COUNTEREXAMPLE	foreground SET cannot finish during the full rewrite
+S06	append-forever	COUNTEREXAMPLE	no reclamation; all overwrite bytes retained
+writes disabled (append): injected ENOSPC (StorageFull)
+writes disabled (building compaction output): injected ENOSPC (StorageFull)
+S07	baseline	BASELINE_PASS	fixture assertions held
+writes disabled (append): injected ENOSPC (StorageFull)
+writes disabled (building compaction output): injected ENOSPC (StorageFull)
+S07	late-compaction	COUNTEREXAMPLE	fourth write took reserved rewrite space; late policy could not install replacement
+kv-experiment: unsupported segment version
+S08	baseline	BASELINE_PASS	fixture assertions held
+kv-experiment: unsupported segment version for selected policy
+kv-experiment: unsupported segment version
+S08	version-dispatch	EQUIVALENT	correctness fixture held; performance is separate
+kv-experiment: unsupported segment version for selected policy
+kv-experiment: unsupported segment version
+S08	latest-only	COUNTEREXAMPLE	latest-only startup refuses a v1 log actually written by the pinned old server
+kv-server: cannot own data directory: lock acquisition failed because the operation would block
+S09	baseline	BASELINE_PASS	fixture assertions held
+S09	unprotected	COUNTEREXAMPLE	two unfenced owners returned stale values after the other's ACK
+S10	baseline	BASELINE_PASS	fixture assertions held
+S10	line-protocol	EQUIVALENT	correctness fixture held; performance is separate
+S11	baseline	BASELINE_PASS	fixture assertions held
+S11	raw-boundary	EQUIVALENT	correctness fixture held; performance is separate
+writes disabled (before append): injected before_append failure
+writes disabled (after_sync): injected after_sync failure
+S12	baseline	BASELINE_PASS	fixture assertions held
+writes disabled (before append): injected before_append failure
+writes disabled (after_sync): injected after_sync failure
+S12	generic-error	COUNTEREXAMPLE	identical FAILURE covered both no write and a replayed write
+S13	baseline	BASELINE_PASS	fixture assertions held
+S13	certificate-tenant	DEFERRED	optional; no authentication, renewal, or handshake evidence
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.01s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running `target/debug/kv-bench --output .amp/in/orb-backup/ci-bench-1796216659-51773 --profile debug --variant blocking /home/user/workspace/kv-store/target/debug/kv-server b2da0b50cbe8f1fca81bb402d4d28ae5ebe47e6c sync-before-ok --variant tokio /home/user/workspace/kv-store/target/debug/kv-tokio-server b2da0b50cbe8f1fca81bb402d4d28ae5ebe47e6c sync-before-ok --clients 2 --ops 32 --warmup 0 --trials 2 --seed 42`
+history and restart gate: blocking
+history and restart gate: tokio
+trial 1 of 2: blocking
+trial 1 of 2: tokio
+trial 2 of 2: tokio
+trial 2 of 2: blocking
+Run records: /home/user/workspace/kv-store/.amp/in/orb-backup/ci-bench-1796216659-51773

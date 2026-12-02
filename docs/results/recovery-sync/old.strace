@@ -1,0 +1,6 @@
+46696 fsync(4</home/user/workspace/.amp/in/orb-backup/recovery-sync-evidence/old>) = 0
+46696 write(1<pipe:[134611]>, "LISTENING 127.0.0.1:38587\n", 26) = 26
+46698 +++ exited with 0 +++
+46699 +++ exited with 0 +++
+46697 +++ exited with 0 +++
+46696 +++ exited with 0 +++
