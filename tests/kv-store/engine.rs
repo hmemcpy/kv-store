@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use clap::Parser;
 use kv_store::{Config, Engine, Key, Rejection, Store, Value};
 use std::{
     ffi::OsString,
@@ -41,10 +42,37 @@ impl Drop for DataDir {
 }
 
 fn config(path: &Path, extra: &[&str]) -> Result<Config> {
-    let args = [OsString::from("--data-dir"), path.into()];
+    let args = [
+        OsString::from("kv-server"),
+        OsString::from("--data-dir"),
+        path.into(),
+    ];
     Ok(Config::parse(
         args.into_iter().chain(extra.iter().map(OsString::from)),
     )?)
+}
+
+#[test]
+fn invalid_library_config_does_not_create_storage() -> Result<()> {
+    for option in ["--max-key-bytes=1048577", "--bind=0.0.0.0:0"] {
+        let data = DataDir::new()?;
+        let config = Config::try_parse_from([
+            OsString::from("kv-server"),
+            OsString::from("--data-dir"),
+            data.0.clone().into(),
+            option.into(),
+        ])?;
+        let Err(error) = Engine::start(config.clone()) else {
+            panic!("engine accepted invalid config");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let error = kv_store::run(config)
+            .err()
+            .ok_or("server accepted invalid config")?;
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(fs::read_dir(&data.0)?.next().is_none());
+    }
+    Ok(())
 }
 
 #[test]

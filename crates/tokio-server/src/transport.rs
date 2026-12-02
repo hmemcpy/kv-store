@@ -13,6 +13,7 @@ use tokio::{
 };
 
 pub(super) fn run(config: Config) -> io::Result<()> {
+    config.validate()?;
     let listener = std::net::TcpListener::bind(config.bind_addr())?;
     listener.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()

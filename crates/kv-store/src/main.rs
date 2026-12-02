@@ -1,11 +1,8 @@
 #![forbid(unsafe_code)]
 
-fn main() -> std::process::ExitCode {
-    match kv_store::run(std::env::args_os().skip(1)) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("kv-server: {error}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+use anyhow::Context;
+
+fn main() -> anyhow::Result<()> {
+    let config = kv_store::Config::parse(std::env::args_os()).unwrap_or_else(|error| error.exit());
+    kv_store::run(config).context("kv-server failed")
 }

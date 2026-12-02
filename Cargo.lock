@@ -137,11 +137,16 @@ version = "0.1.0"
 [[package]]
 name = "kv-store"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+]
 
 [[package]]
 name = "kv-tokio-server"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "kv-store",
  "tokio",
 ]

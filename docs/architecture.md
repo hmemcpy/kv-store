@@ -188,7 +188,7 @@ An uncertain switch would stop maintenance. Recovery and temporary-file cleanup 
 
 These defaults are tuning choices, not proven optimal sizes. They do not cap total process memory or AOF growth. Map overhead, thread stacks, and allocation costs need additional memory.
 
-[`Config`](../crates/kv-store/src/config.rs) defines defaults and checked overrides. [Full limits](storage-format.md#serving-limits-and-disk-space) distinguish admission settings from fixed storage bounds. Internal knobs are a 4 KiB connection buffer, a 64 KiB append buffer, and a 2 ms listener/shutdown poll. The writer blocks on its queue when idle.
+[`Config`](../crates/kv-store/src/config.rs) defines defaults and checked overrides. Both servers use clap derives for argument parsing and help, with explicit checks for store limits before startup. Their entry points use anyhow for runtime error context; engine errors stay typed. [Full limits](storage-format.md#serving-limits-and-disk-space) distinguish admission settings from fixed storage bounds. Internal knobs are a 4 KiB connection buffer, a 64 KiB append buffer, and a 2 ms listener/shutdown poll. The writer blocks on its queue when idle.
 
 ### Alternatives considered: limits and connection handling
 

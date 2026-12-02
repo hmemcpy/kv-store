@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+
 [lints]
 workspace = true
 

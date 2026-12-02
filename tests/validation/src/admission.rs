@@ -164,6 +164,24 @@ pub fn request_limits(binary: &Path) -> Result<()> {
 
 pub fn configuration(binary: &Path) -> Result<()> {
     let f = Fixture::new(binary, "configuration")?;
+    for flag in ["--help", "--version"] {
+        let output = std::process::Command::new(binary).arg(flag).output()?;
+        equal(flag, output.status.code(), Some(0))?;
+        if output.stdout.is_empty() || !output.stderr.is_empty() {
+            return Err(format!("{flag} should print to stdout without opening storage").into());
+        }
+    }
+    for args in [
+        vec![],
+        vec!["--data-dir"],
+        vec!["--data-dir", "unused", "--tenant", "1", "--tenant=2"],
+    ] {
+        let output = std::process::Command::new(binary).args(&args).output()?;
+        equal("CLI usage error", output.status.code(), Some(2))?;
+        if !output.stdout.is_empty() || output.stderr.is_empty() {
+            return Err(format!("{args:?} should report a usage error on stderr").into());
+        }
+    }
     for args in [
         ["--max-connections", "0"],
         ["--queue-capacity", "0"],
@@ -179,6 +197,26 @@ pub fn configuration(binary: &Path) -> Result<()> {
     ] {
         f.refuse(&args).map_err(|e| format!("{args:?}: {e}"))?;
     }
+    if std::fs::read_dir(&f.data)?.next().is_some() {
+        return Err("invalid configuration created storage files".into());
+    }
+    let server = f.start(&[
+        "--max-key-bytes=1",
+        "--max-value-bytes=5",
+        "--batch-bytes=30",
+    ])?;
+    let mut client = server.connect()?;
+    equal(
+        "equals options at limit",
+        client.set(b"k", b"12345")?,
+        Reply::Ok,
+    )?;
+    error(
+        "equals options enforced",
+        client.set(b"kk", b"12345")?,
+        "TOO_LARGE",
+    )?;
+    server.shutdown()?;
     f.start(&[])?.shutdown()
 }
 

@@ -6,7 +6,7 @@ Both `kv-server` (package `kv-store`) and `kv-tokio-server` use this interface a
 
 Start with `kv-server --data-dir DIR --bind 127.0.0.1:0 --tenant 1`. The server prints `LISTENING IP:PORT` to stdout only after recovery and durable initialization. Diagnostics go to stderr. Port zero lets the OS choose a free port; only loopback addresses are accepted.
 
-Options use separate name/value arguments, such as `--max-connections 128`. Unknown, repeated, or invalid options stop startup. The server does not use the console's clap parser. [`Config::parse`](../crates/kv-store/src/config.rs) defines these limits:
+Both servers use clap to parse options and generate help. Options accept `--max-connections 128` or `--max-connections=128`. `--help` and `--version` print to stdout and exit successfully without opening storage. Unknown, repeated, missing, or invalid options print to stderr and exit with status 2. [`Config::parse`](../crates/kv-store/src/config.rs) also checks the relationships between limits before startup:
 
 | Area | Options |
 | --- | --- |
@@ -16,6 +16,8 @@ Options use separate name/value arguments, such as `--max-connections 128`. Unkn
 | Batching and deadlines | `--batch-bytes`, `--io-timeout-ms` |
 
 Byte quotas count key plus value bytes. Fixed storage bounds are independent of configurable admission limits. [Defaults](storage-format.md#serving-limits-and-disk-space).
+
+Runtime failures exit with status 1. The server entry points use anyhow to report error context; the engine and transports retain typed errors and `io::Result`.
 
 Both servers append to one unbounded `append.aof`. Neither performs compaction or rollover. Physical append or sync failure returns `OUTCOME_UNKNOWN` and disables later writes. No disk-budget option or rejection code is defined.
 

@@ -52,6 +52,7 @@ impl ReadLease {
 
 impl Engine {
     pub fn start(config: Config) -> io::Result<Self> {
+        config.validate()?;
         let data = Directory::prepare_path(&config.data_dir)?;
         let stopping = Arc::new(AtomicBool::new(false));
         let disabled = Arc::new(AtomicBool::new(false));

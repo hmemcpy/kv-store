@@ -13,6 +13,6 @@ for binary in kv-server kv-tokio-server; do
       echo "$binary unexpectedly accepted $option" >&2
       exit 1
     fi
-    grep -Fq -- "unknown option: $option" <<< "$output"
+    grep -Fq -- "unexpected argument '$option'" <<< "$output"
   done
 done

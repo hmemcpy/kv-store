@@ -7,11 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<()> {
-    serve(Config::parse(args)?)
-}
-
-fn serve(config: Config) -> io::Result<()> {
+pub fn run(config: Config) -> io::Result<()> {
+    config.validate()?;
     let listener = TcpListener::bind(config.bind)?;
     listener.set_nonblocking(true)?;
     let engine = Engine::start(config.clone())?;
