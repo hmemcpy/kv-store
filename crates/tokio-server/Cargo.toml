@@ -1,0 +1,20 @@
+[package]
+name = "kv-tokio-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+fault-injection = ["kv-store/fault-injection"]
+
+[dependencies]
+kv-store = { path = "../kv-store" }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "kv-tokio-server"
+path = "src/main.rs"
