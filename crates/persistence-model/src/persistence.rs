@@ -15,6 +15,7 @@ pub enum Scenario {
     WriteBeforeRotationIsDurable,
     DeleteBeforeCompactionIsDurable,
     LogDefiniteRejection,
+    AppendBeforeTailRepairIsDurable,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -128,7 +129,44 @@ impl DirEdit {
 
 struct File {
     issued: Vec<u8>,
-    synced_len: usize,
+    stable: Vec<u8>,
+    // The fixture has at most one pending truncate between crashes or syncs.
+    truncate_to: Option<usize>,
+}
+
+impl File {
+    fn crash_versions(&self) -> Vec<Vec<u8>> {
+        let floor = self.truncate_to.unwrap_or(self.stable.len());
+        let mut versions: Vec<_> = (floor..=self.issued.len())
+            .filter_map(|len| self.issued.get(..len).map(<[u8]>::to_vec))
+            .collect();
+        if let Some(cut) = self.truncate_to {
+            // If the truncate is lost, bytes written over the old tail and
+            // bytes extending the old EOF can persist independently.
+            let old_eof = self.stable.len();
+            let overlap_end = old_eof.min(self.issued.len());
+            let overwritten = self.issued.get(cut..overlap_end).unwrap_or_default();
+            let extension = self.issued.get(old_eof..).unwrap_or_default();
+            for prefix in 0..=overwritten.len() {
+                let mut old = self.stable.clone();
+                if let (Some(dest), Some(src)) =
+                    (old.get_mut(cut..cut + prefix), overwritten.get(..prefix))
+                {
+                    dest.copy_from_slice(src);
+                }
+                for extra in 0..=extension.len() {
+                    if let Some(bytes) = extension.get(..extra) {
+                        let mut survivor = old.clone();
+                        survivor.extend_from_slice(bytes);
+                        versions.push(survivor);
+                    }
+                }
+            }
+        }
+        versions.sort_unstable();
+        versions.dedup();
+        versions
+    }
 }
 
 #[derive(Default)]
@@ -149,7 +187,8 @@ impl Disk {
         self.edit(DirEdit::Link(name, self.files.len()));
         self.files.push(File {
             issued: Vec::new(),
-            synced_len: 0,
+            stable: Vec::new(),
+            truncate_to: None,
         });
     }
 
@@ -165,9 +204,20 @@ impl Disk {
         Ok(())
     }
 
+    fn truncate(&mut self, name: Name, len: usize) -> Result<(), FixtureError> {
+        let file = self.file_mut(name)?;
+        if file.truncate_to.is_some() || file.issued != file.stable || len >= file.issued.len() {
+            return Err(FixtureError);
+        }
+        file.issued.truncate(len);
+        file.truncate_to = Some(len);
+        Ok(())
+    }
+
     fn sync_file(&mut self, name: Name) -> Result<(), FixtureError> {
         let file = self.file_mut(name)?;
-        file.synced_len = file.issued.len();
+        file.stable.clone_from(&file.issued);
+        file.truncate_to = None;
         Ok(())
     }
 
@@ -180,6 +230,20 @@ impl Disk {
     fn sync_directory(&mut self) {
         self.stable.clone_from(&self.live);
         self.pending.clear();
+    }
+
+    fn from_crash(image: &BTreeMap<Name, &[u8]>) -> Self {
+        let mut disk = Self::default();
+        for (&name, &bytes) in image {
+            disk.live.insert(name, disk.files.len());
+            disk.files.push(File {
+                issued: bytes.to_vec(),
+                stable: bytes.to_vec(),
+                truncate_to: None,
+            });
+        }
+        disk.sync_directory();
+        disk
     }
 
     fn crash_images(
@@ -202,7 +266,12 @@ impl Disk {
         for dir in directories {
             let entries = dir
                 .into_iter()
-                .map(|(name, id)| Ok((name, self.files.get(id).ok_or(FixtureError)?)))
+                .map(|(name, id)| {
+                    Ok((
+                        name,
+                        self.files.get(id).ok_or(FixtureError)?.crash_versions(),
+                    ))
+                })
                 .collect::<Result<Vec<_>, FixtureError>>()?;
             Self::choose_bytes(&entries, &mut BTreeMap::new(), &mut visit);
         }
@@ -210,21 +279,19 @@ impl Disk {
     }
 
     fn choose_bytes<'a>(
-        entries: &[(Name, &'a File)],
+        entries: &'a [(Name, Vec<Vec<u8>>)],
         image: &mut BTreeMap<Name, &'a [u8]>,
         visit: &mut impl FnMut(&BTreeMap<Name, &'a [u8]>),
     ) {
-        let Some((&(name, file), rest)) = entries.split_first() else {
+        let Some(((name, versions), rest)) = entries.split_first() else {
             visit(image);
             return;
         };
-        for length in file.synced_len..=file.issued.len() {
-            if let Some(bytes) = file.issued.get(..length) {
-                image.insert(name, bytes);
-                Self::choose_bytes(rest, image, visit);
-            }
+        for bytes in versions {
+            image.insert(*name, bytes);
+            Self::choose_bytes(rest, image, visit);
         }
-        image.remove(&name);
+        image.remove(name);
     }
 }
 
@@ -343,6 +410,34 @@ impl Run {
     fn publish(&mut self, write: Write) {
         self.published.push(write);
         write.apply(&mut self.visible);
+    }
+
+    fn restart(&mut self, active: Name, length: usize) -> Result<usize, FixtureError> {
+        let mut chosen = None;
+        self.disk.crash_images(|image| {
+            if chosen.is_none()
+                && image
+                    .get(&active)
+                    .is_some_and(|bytes| bytes.len() == length)
+                && let (_, Ok((replay, records))) = recover(image)
+            {
+                let last_id = records.iter().map(|write| write.id).max();
+                chosen = Some((Disk::from_crash(image), replay, last_id));
+            }
+        })?;
+        let (disk, replay, last_id) = chosen.ok_or(FixtureError)?;
+        self.disk = disk;
+        // Attempts beyond the recovered prefix are no longer eligible to take
+        // effect, even after accepting more writes in the new process.
+        self.accepted
+            .retain(|write| last_id.is_some_and(|id| write.id <= id));
+        self.visible = replay.values;
+        for &restored in self.visible.values() {
+            if !self.published.contains(&restored) {
+                self.published.push(restored);
+            }
+        }
+        Ok(replay.active_tail_bytes)
     }
 
     fn boundary(&mut self, name: &'static str) -> Result<(), FixtureError> {
@@ -474,8 +569,8 @@ pub fn run_scenario(scenario: Scenario) -> Result<Vec<Boundary>, FixtureError> {
         run.disk.sync_directory();
     }
     run.boundary("rotation before manifest")?;
-    let sealed_len =
-        u8::try_from(run.disk.file_mut(Name::Segment(1))?.synced_len).map_err(|_| FixtureError)?;
+    let sealed_len = u8::try_from(run.disk.file_mut(Name::Segment(1))?.stable.len())
+        .map_err(|_| FixtureError)?;
     run.manifest(2, 2, &[[1, sealed_len]])?;
     run.boundary("rotation manifest temp written")?;
     if scenario != Scenario::UnsyncedManifestContents {
@@ -553,7 +648,40 @@ pub fn run_scenario(scenario: Scenario) -> Result<Vec<Boundary>, FixtureError> {
     let partial = write(7, 1, 3, 40);
     run.accepted.push(partial);
     let [id, tenant, ..] = partial.bytes();
-    run.disk.append(Name::Segment(2), &[id, tenant])?;
+    let active = Name::Segment(2);
+    run.disk.append(active, &[id, tenant])?;
     run.boundary("partial append failed (unknown, never published)")?;
+
+    if matches!(
+        scenario,
+        Scenario::Baseline | Scenario::AppendBeforeTailRepairIsDurable
+    ) {
+        let length = run.disk.file_mut(active)?.issued.len();
+        let tail = run.restart(active, length)?;
+        let cut = length - tail;
+        run.boundary("restart with incomplete active tail")?;
+        run.disk.truncate(active, cut)?;
+        run.boundary("active tail truncated, not synced")?;
+
+        // Continue the harder branch: the second crash lost the truncate.
+        // At the boundary above, recovery was also checked with the truncate kept.
+        let tail = run.restart(active, length)?;
+        run.boundary("restart after crash during unsynced repair")?;
+        run.disk.truncate(active, length - tail)?;
+        if scenario == Scenario::Baseline {
+            run.disk.sync_file(active)?;
+            run.boundary("active tail repair synced, before append")?;
+        }
+        let new = write(8, 1, 4, 50);
+        run.append(2, new)?;
+        run.boundary("append after tail repair, before sync")?;
+        run.disk.sync_file(active)?;
+        run.publish(new);
+        run.acknowledged.push(new);
+        run.boundary("append after tail repair acknowledged")?;
+        let length = run.disk.file_mut(active)?.issued.len();
+        run.restart(active, length)?;
+        run.boundary("restart after repaired append")?;
+    }
     Ok(run.boundaries)
 }

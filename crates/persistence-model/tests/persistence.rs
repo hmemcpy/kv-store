@@ -144,6 +144,82 @@ fn unsynced_appends_include_every_byte_cut_and_only_complete_records_replay()
 }
 
 #[test]
+fn tail_repair_survives_a_second_crash_and_preserves_the_next_acknowledged_write()
+-> Result<(), FixtureError> {
+    let report = run_scenario(Scenario::Baseline)?;
+    for (name, expected) in [
+        ("restart with incomplete active tail", &[(None, 2)][..]),
+        ("active tail truncated, not synced", &[(None, 0), (None, 2)]),
+        ("restart after crash during unsynced repair", &[(None, 2)]),
+        ("active tail repair synced, before append", &[(None, 0)]),
+        (
+            "append after tail repair, before sync",
+            &[(None, 0), (None, 1), (None, 2), (None, 3), (Some(8), 0)],
+        ),
+        ("append after tail repair acknowledged", &[(Some(8), 0)]),
+        ("restart after repaired append", &[(Some(8), 0)]),
+    ] {
+        let boundary = at(&report, name)?;
+        assert_eq!(boundary.visible.get(&(1, 1)).map(|w| w.id), Some(6));
+        let visible_new = matches!(
+            name,
+            "append after tail repair acknowledged" | "restart after repaired append"
+        )
+        .then_some(8);
+        assert_eq!(
+            boundary.visible.get(&(1, 4)).map(|w| w.id),
+            visible_new,
+            "{name}"
+        );
+        let actual = boundary
+            .outcomes
+            .iter()
+            .map(|outcome| {
+                assert_eq!(outcome.generation, Some(3));
+                assert!(outcome.violations.is_empty(), "{name}: {outcome:?}");
+                let replay = outcome.replay.as_ref().map_err(|_| FixtureError)?;
+                assert_eq!(replay.values.get(&(1, 1)).map(|w| w.id), Some(6));
+                assert_eq!(replay.values.get(&(2, 1)).map(|w| w.id), Some(3));
+                assert!(
+                    !replay.values.contains_key(&(1, 3)),
+                    "torn SET must not reappear"
+                );
+                Ok((
+                    replay.values.get(&(1, 4)).map(|w| w.id),
+                    replay.active_tail_bytes,
+                ))
+            })
+            .collect::<Result<BTreeSet<_>, FixtureError>>()?;
+        assert_eq!(actual, expected.iter().copied().collect(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn unsynced_repair_can_mix_the_old_tail_with_the_new_append() -> Result<(), FixtureError> {
+    let report = run_scenario(Scenario::AppendBeforeTailRepairIsDurable)?;
+    let boundary = at(&report, "append after tail repair, before sync")?;
+    let witness = boundary.outcomes.iter().find(|outcome| {
+        outcome.violations.contains(&Violation::NotAnAcceptedPrefix)
+            && outcome.replay.as_ref().is_ok_and(|replay| {
+                replay.active_tail_bytes == 0
+                    && replay
+                        .values
+                        .get(&(1, 4))
+                        .is_some_and(|mixed| mixed.id == 7 && mixed.value == 50)
+            })
+    });
+    assert!(
+        witness.is_some(),
+        "old [7, 1] plus new [4, 50] must show a mixed record"
+    );
+    println!(
+        "AppendBeforeTailRepairIsDurable: [7, 1, 4, 50] is not an accepted record (NotAnAcceptedPrefix)"
+    );
+    Ok(())
+}
+
+#[test]
 fn bad_order_has_specific_counterexamples() -> Result<(), FixtureError> {
     use Scenario::*;
     use Violation::*;

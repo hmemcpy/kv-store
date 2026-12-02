@@ -4,11 +4,11 @@
 
 ## What can survive a crash
 
-The model separates each file's issued bytes from its synced byte count, and the live directory from the synced directory. A successful file sync makes all issued bytes of that file stable, not its name. A successful directory sync makes the current names stable, not their file contents.
+The model separates each file's issued bytes from its stable image, and the live directory from the synced directory. A successful file sync makes the current bytes and length stable, not the file's name. A successful directory sync makes the current names stable, not their file contents. After a crash, the selected file and directory images become the starting point for the next process.
 
 At every scripted boundary, the model tries every distinct directory image obtained by keeping or dropping each unsynced directory edit in issue order. Rename is one indivisible edit: after rename over `MANIFEST` but before directory sync, the stable old manifest can remain, or the new manifest can replace it. An unsynced unlink can survive even if an earlier rename does not. This is a fault model, not a claim that every filesystem permits every such combination.
 
-For each file in each directory image, the model tries every persisted length from the synced length through the issued length, inclusive, independently of other files and directory edits. This includes no additional bytes, complete unsynced records, and a cut inside any issued record. An uncertain append or sync gives no new minimum stable length; never-issued bytes cannot survive. The model assumes append-prefix persistence, no loss of synced bytes, no torn atomic rename, and no fabricated bytes, holes, bit flips, or reordered writes inside the append. The real storage contract and corruption tests must cover risks outside those assumptions.
+For an append without a pending truncate, the model tries every persisted length from the stable length through the issued length, inclusive, independently of other files and directory edits. This includes no additional bytes, complete unsynced records, and a cut inside any issued record. An uncertain append or sync gives no new minimum stable length. Apart from an issued truncate or overwrite, the model does not lose stable bytes. It does not fabricate bytes, introduce holes or bit flips, or tear atomic renames.
 
 Recovery ignores unlisted files. It replays the manifest's sealed list in order, verifies exact sealed lengths and complete records, then replays the active segment up to its last complete record. It reports the number of leftover active bytes. Each fixture write has a distinct ID in writer order, even when two values are equal. The report checks that the final map is the map of some accepted writer prefix, that every published and acknowledged write is represented or superseded on its own tenant/key, and that no definite rejection was published or replayed. It also rejects acknowledgement without publication. `persistence::run_scenario` returns the pre-crash visible map and distinct outcomes for each boundary, including manifest generation, replay or recovery error, and detected violations.
 
@@ -22,6 +22,22 @@ Recovery ignores unlisted files. It replays the manifest's sealed list in order,
 | Obsolete deletion, before and after directory sync | Only the new manifest can survive. Leftover unlisted files don't affect recovery. |
 
 The negative scenarios expose loss from early OK or early publication, OK after sync but before publication, a new manifest that points to an unsynced name or has unsynced contents, a compacted file installed without syncing its contents, an acknowledged write on the new active segment while the old manifest can still survive, early deletion leaving the old manifest with a missing segment, and a definite rejection that wrongly entered the log.
+
+## Sync tail repair before accepting a new append
+
+The tail-repair fixture starts with a real model crash image: the previous active log has a complete unacknowledged SET (write 6) followed by two bytes of the next SET (write 7). Recovery accepts write 6, discards the incomplete record, and truncates to the last complete record. It never appends after an unsynced truncate in the baseline.
+
+| Additional boundary | Expected result |
+| --- | --- |
+| Restart with incomplete active tail | Write 6 replays; two tail bytes remain on disk. |
+| Active tail truncated, not synced | A second crash may leave either zero or two tail bytes. Both replay write 6 and neither replays write 7. |
+| Restart after crash during unsynced repair | Continue the branch where the truncate was lost. The same tail needs repair again. |
+| Active tail repair synced, before append | No crash image can bring back the old tail. |
+| Append after tail repair, before sync | The new record (write 8) survives as any prefix, including zero or all four bytes. Only the complete record replays. |
+| Append after tail repair acknowledged | The full new record is durable; there is no tail. |
+| Restart after repaired append | Write 8 is visible after restart, write 6 still survives, and write 7 has not reappeared. |
+
+For the counterexample, skip the second truncate's sync and crash after issuing write 8 but before its sync. If the truncate survives, the model tries prefixes of the new image from the truncate point. If it is lost, the old bytes initially remain; the in-range overwrite and the extension beyond the old end of file can each persist a prefix independently. That admits the stale `[7, 1]` followed by the new `[4, 50]` without the new `[8, 1]`. The toy replay sees a full mixed record that no client wrote and reports `NotAnAcceptedPrefix`. A model that only admits an ordered prefix of all effects would not admit this mixed record. A real checksummed log may instead refuse startup; this model does not test real checksums or claim that a given device can produce this image.
 
 ## How to check a client history
 
@@ -45,9 +61,9 @@ Use the hook definitions in [the subprocess contract](interfaces.md) and check t
 | `before_publish`, `after_publish`, client OK | No visibility before durable sync. Hook before any published update and after map-lock release; exercise an unknown reply before publish that only replay exposes and one after publish already visible to GET. OK is issued after the ordered map updates. |
 | `rotation_before_manifest`, `manifest_after_rename` | Check new segment header sync and directory sync before installing the manifest; check temp manifest sync, atomic rename and a second directory sync in that order. No append to the new active segment until that last sync succeeds. On uncertain installation, a new write must be rejected and both potentially referenced sets retained. |
 | `compaction_output_synced`, `compaction_before_manifest`, `manifest_after_rename`, `compaction_after_manifest`, `before_obsolete_delete` | Verify the replacement bytes and final directory entry are synced before any manifest can name them. Verify compaction uses the full sealed prefix for the current generation and leaves the active segment last, including an overwrite made while building the output. Check directory sync before any obsolete unlink, and verify retention on uncertain install. Exercise both manifest choices with fixtures or equivalent crash images; a process kill after rename normally observes the live new name and cannot exercise both power-loss outcomes. |
-| Startup and recovery | Review that only manifest-listed files replay; sealed files must match exact lengths; active repair truncates and syncs before serving or appending. Test missing files, invalid manifests, record corruption, version and format limits, exact sealed lengths, and allocation high-water bookkeeping before deleting recognizable orphans. |
+| Startup and recovery | Review that only manifest-listed files replay; sealed files must match exact lengths. For an incomplete active tail, verify truncate to the last valid offset and file sync before listener readiness or append. If truncate or sync fails, do not serve or append. Exercise a restart during repair (with a test hook or equivalent unsynced and synced images), then append, acknowledge, and restart again. Test missing files, invalid manifests, record corruption, version and format limits, exact sealed lengths, and allocation high-water bookkeeping before deleting recognizable orphans. |
 
-This fixture uses short invented encodings, fixed operation counts and one rotation and compaction. It does not model the server's checksums, version or length decoding, segment ID allocation high-water mark, startup cleanup, file locks, durable tail truncation, resource admission, or concurrent scheduling. It reports incomplete tails but does not simulate a second crash during repair. It establishes no performance comparison and is not evidence that the real server implements these transitions. A subprocess kill exercises process recovery with the OS cache intact; it does not replace these power-loss cases.
+This fixture uses short invented encodings, fixed operation counts, one rotation and compaction, and one chosen torn record for the repeated restart. It models one pending truncate per file, not general rewrites or storage hardware. It does not model the server's checksums, version or length decoding, segment ID allocation high-water mark, startup cleanup, file locks, resource admission, or concurrent scheduling. It establishes no performance comparison and is not evidence that the real server implements these transitions. A subprocess kill exercises process recovery with the OS cache intact; it does not replace these power-loss cases.
 
 ## Run the checks
 
