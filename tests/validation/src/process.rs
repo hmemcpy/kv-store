@@ -64,11 +64,19 @@ impl Server {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         let mut server = Self {
             child: command.spawn()?,
             address: None,
         };
+        // Forward from the unrestricted harness: a file-size-limited server
+        // must not inherit the harness's regular log file as its stderr.
+        let mut stderr = server.child.stderr.take().ok_or("server stderr missing")?;
+        thread::Builder::new()
+            .name("kv-validate-stderr".into())
+            .spawn(move || {
+                let _ = io::copy(&mut stderr, &mut io::stderr());
+            })?;
         let stdout = server.child.stdout.take().ok_or("server stdout missing")?;
         let (tx, rx) = mpsc::sync_channel(1);
         thread::Builder::new()
