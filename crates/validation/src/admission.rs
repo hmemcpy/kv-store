@@ -120,8 +120,8 @@ pub fn request_limits(binary: &Path) -> Result<()> {
         (
             "--max-key-bytes",
             "4",
-            b"*2\r\n$3\r\nGET\r\n$4\r\n1234\r\n",
-            b"*2\r\n$3\r\nGET\r\n$5\r\n12345\r\n",
+            b"*3\r\n$3\r\nSET\r\n$4\r\n1234\r\n$0\r\n\r\n",
+            b"*3\r\n$3\r\nSET\r\n$5\r\n12345\r\n$0\r\n\r\n",
         ),
         (
             "--max-value-bytes",
@@ -147,10 +147,10 @@ pub fn request_limits(binary: &Path) -> Result<()> {
         let server = f.start(&[option, limit])?;
         let mut client = server.connect()?;
         client.send(within)?;
-        let expected = if option == "--max-value-bytes" || option == "--max-arguments" {
-            Reply::Ok
-        } else {
+        let expected = if option == "--max-header-bytes" {
             Reply::Bulk(None)
+        } else {
+            Reply::Ok
         };
         equal(option, client.read_reply()?, expected)?;
         client.send(over)?;

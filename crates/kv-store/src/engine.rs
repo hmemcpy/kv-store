@@ -147,9 +147,7 @@ impl Store {
     pub fn get(&self, key: &Key) -> Result<Option<ReadLease>, Rejection> {
         self.0.metrics.get_count.fetch_add(1, Relaxed);
         let mut reservation = self.reserve();
-        let result = if key.as_bytes().len() > self.0.config.key {
-            Err(Rejection::TooLarge)
-        } else if self.is_stopping() {
+        let result = if self.is_stopping() {
             Err(Rejection::WritesUnavailable)
         } else {
             self.0.tenant.get(key, &mut reservation, &self.0.metrics)

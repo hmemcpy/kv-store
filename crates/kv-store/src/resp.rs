@@ -192,7 +192,8 @@ impl Decoder {
                         self.next_header(Stage::Name { remaining: len - 1 })?;
                     } else {
                         let limit = match self.stage {
-                            Stage::GetKey | Stage::SetKey => self.limits.key,
+                            Stage::GetKey => crate::MAX_KEY,
+                            Stage::SetKey => self.limits.key,
                             Stage::SetValue(_) => self.limits.value,
                             _ => self.limits.request,
                         };

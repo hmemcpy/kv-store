@@ -230,6 +230,20 @@ pub fn historical(binary: &Path) -> Result<()> {
         client.get(b"q")?,
         bulk(old),
     )?;
+    equal(
+        "historical long key remains readable under the lowered SET key cap",
+        client.get(b"long-key")?,
+        bulk(b"v"),
+    )?;
+    for (key, value) in [(b"new-long".as_slice(), b"x".as_slice()), (b"l", b"new")] {
+        let mut rejected = server.connect()?;
+        error(
+            "new SET exceeds lowered admission cap",
+            rejected.set(key, value)?,
+            "TOO_LARGE",
+        )?;
+        closed(&mut rejected)?;
+    }
     error(
         "new growth while above lowered quota",
         client.set(b"a", b"x")?,
@@ -264,6 +278,13 @@ pub fn historical(binary: &Path) -> Result<()> {
         client.get(b"b")?,
         Reply::Bulk(None),
     )?;
+    for key in [b"new-long".as_slice(), b"l"] {
+        equal(
+            "oversize SET absent after restart",
+            client.get(key)?,
+            Reply::Bulk(None),
+        )?;
+    }
     equal("new overwrite survives", client.get(b"q")?, bulk(b"xy"))?;
     server.shutdown()?;
 
