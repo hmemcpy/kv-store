@@ -43,7 +43,8 @@ fn console_preserves_bytes_and_recovers_from_command_errors() -> io::Result<()> 
         Ok(())
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_kv-cli"))
-        .args(["--addr", &address.to_string()])
+        .arg(format!("--addr={address}"))
+        .arg("--timeout-ms=5000")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -122,6 +123,7 @@ fn console_stops_on_lost_reply_without_sending_next_command() -> io::Result<()> 
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("console session failed"));
     assert!(error.contains("may have committed"));
     assert!(error.contains("no retry attempted"));
     Ok(())
@@ -134,16 +136,26 @@ fn cli_help_and_invalid_options_do_not_need_a_server() -> io::Result<()> {
         .output()?;
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("--addr"));
+    let version = Command::new(env!("CARGO_BIN_EXE_kv-cli"))
+        .arg("--version")
+        .output()?;
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        concat!("kv-cli ", env!("CARGO_PKG_VERSION"))
+    );
     for args in [
         vec!["--unknown"],
         vec!["--addr"],
+        vec!["--addr", "not-an-address"],
+        vec!["--timeout-ms"],
         vec!["--timeout-ms", "0"],
         vec!["--timeout-ms", "-1"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_kv-cli"))
             .args(args)
             .output()?;
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(2));
         assert!(!output.stderr.is_empty());
     }
     Ok(())

@@ -1,6 +1,6 @@
 # Client API and console
 
-`kv-client` is a standalone blocking TCP client. `kv-cli` is its line-oriented console. Neither depends on the server or validation crates; validation re-exports the client so existing scenarios and benchmarks use the same implementation. There are no new external dependencies, server commands or durability changes.
+`kv-client` is a standalone blocking TCP client. `kv-cli` is its line-oriented console, using clap for options and anyhow for error context. Neither depends on the server or validation crates; validation re-exports the client so existing scenarios and benchmarks use the same implementation. The library retains `io::Result` and typed replies; server commands and durability are unchanged.
 
 ## Connect and issue commands
 
@@ -65,7 +65,7 @@ Manual pipelining does not change server scheduling or acknowledgement rules. Do
 cargo run -p kv-client --bin kv-cli -- --addr 127.0.0.1:6379 --timeout-ms 5000
 ```
 
-Defaults are `127.0.0.1:6379` and 5,000 milliseconds. Use `--help` without starting a server. The console connects once and accepts:
+Defaults are `127.0.0.1:6379` and 5,000 milliseconds. Use `--help` or `--version` without starting a server. Options accept both `--addr IP:PORT` and `--addr=IP:PORT` forms; the timeout must be positive. The console connects once and accepts:
 
 - `GET key`
 - `SET key value`
@@ -91,7 +91,7 @@ kv> GET absent
 (nil)
 ```
 
-Values print in quotes. Control bytes, non-ASCII bytes, backslashes and double quotes are escaped, so binary values cannot inject terminal controls. Server error text is escaped too. Syntax errors and complete server errors print `(error)` and leave the console running. A network/protocol failure exits with status 1 and a warning about unknown write outcomes. Invalid options and oversized input also exit with status 1. Normal EOF or QUIT exits with status 0; recoverable command errors do not change that exit status.
+Values print in quotes. Control bytes, non-ASCII bytes, backslashes and double quotes are escaped, so binary values cannot inject terminal controls. Server error text is escaped too. Syntax errors and complete server errors print `(error)` and leave the console running. A network/protocol failure exits with status 1 and a warning about unknown write outcomes. Invalid startup options exit with clap's status 2; oversized console input exits with status 1. Normal EOF or QUIT exits with status 0; recoverable command errors do not change that exit status.
 
 Prompts and the connection banner appear only when both stdin and stdout are terminals. Redirected input works without prompts:
 

@@ -1,3 +1,4 @@
+use anyhow::{Context, ensure};
 use kv_client::{Client, Command, Reply};
 use std::io::{self, BufRead, Read, Write};
 
@@ -23,7 +24,7 @@ pub fn run(
     mut input: impl BufRead,
     output: &mut impl Write,
     interactive: bool,
-) -> io::Result<()> {
+) -> anyhow::Result<()> {
     let mut line = Vec::new();
     loop {
         if interactive {
@@ -38,23 +39,16 @@ pub fn run(
         {
             return Ok(());
         }
-        if line.len() > MAX_LINE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "input line exceeds 8 MiB",
-            ));
-        }
+        ensure!(line.len() <= MAX_LINE, "input line exceeds 8 MiB");
         match parse(&line) {
             Ok(Input::Empty) => {}
             Ok(Input::Quit) => return Ok(()),
             Ok(Input::Help) => writeln!(output, "{HELP}")?,
             Err(error) => writeln!(output, "(error) {error}")?,
             Ok(Input::Command(command)) => {
-                let reply = client.request(&command).map_err(|error| {
-                    io::Error::new(error.kind(), format!(
-                        "connection failed: {error}; an unacknowledged SET may have committed; no retry attempted"
-                    ))
-                })?;
+                let reply = client.request(&command).context(
+                    "connection failed; an unacknowledged SET may have committed; no retry attempted",
+                )?;
                 print_reply(output, &reply)?;
             }
         }

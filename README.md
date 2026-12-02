@@ -36,7 +36,7 @@ Run only one owner of a data directory. Type `shutdown` on the server's stdin fo
 
 ## Client and console
 
-The standalone `kv-client` crate provides a blocking, binary-safe Rust client with no external dependencies. Both server implementations use the same protocol; validation and benchmarks reuse this client. See [the client API and console guide](crates/client/README.md) for reply types, timeouts, error handling and byte escapes.
+The standalone `kv-client` crate provides a blocking, binary-safe Rust client. Its console uses clap for options and anyhow for error context. Both server implementations use the same protocol; validation and benchmarks reuse this client. See [the client API and console guide](crates/client/README.md) for reply types, timeouts, error handling and byte escapes.
 
 For time to type commands, start the server with `--io-timeout-ms 60000`; its default idle/request deadline is five seconds. With a server running, start the console in another terminal:
 

@@ -12,3 +12,7 @@ workspace = true
 [[bin]]
 name = "kv-cli"
 path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
