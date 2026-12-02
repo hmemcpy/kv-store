@@ -4,11 +4,11 @@ Both `kv-server` (package `kv-store`) and `kv-tokio-server` use this interface a
 
 ## Server
 
-Start with `kv-server --data-dir DIR --bind 127.0.0.1:0 --tenant 1`. Print `LISTENING IP:PORT` to stdout only after recovery and durable initialization. Bind only loopback. Log diagnostics to stderr. Refuse nonempty uninitialized directories. An empty directory is eligible for initialization; a newly created ownership lock does not make it nonempty, but a pre-existing LOCK without `append.log` fails closed. Use the standard library's OS-backed file locking.
+Start with `kv-server --data-dir DIR --bind 127.0.0.1:0 --tenant 1`. Print `LISTENING IP:PORT` to stdout only after recovery and durable initialization. Bind only loopback. Log diagnostics to stderr. Refuse nonempty uninitialized directories. An empty directory is eligible for initialization; a newly created ownership lock does not make it nonempty, but a pre-existing LOCK without `append.aof` fails closed. Use the standard library's OS-backed file locking.
 
 Numeric options for limits: `--max-connections`, `--max-key-bytes`, `--max-value-bytes`, `--max-request-bytes`, `--max-header-bytes`, `--max-arguments`, `--queue-capacity`, `--inflight-bytes`, `--tenant-quota-bytes`, `--node-quota-bytes`, `--batch-bytes`, and `--io-timeout-ms`. Byte quotas count key plus value bytes. Reject invalid configuration rather than silently normalizing it. Fixed format bounds are independent of configurable admission limits.
 
-Both servers append to one unbounded `append.log`. Neither performs compaction or rollover. Physical append or sync failure returns `OUTCOME_UNKNOWN` and disables later writes. No disk-budget option or rejection code is defined.
+Both servers append to one unbounded `append.aof`. Neither performs compaction or rollover. Physical append or sync failure returns `OUTCOME_UNKNOWN` and disables later writes. No disk-budget option or rejection code is defined.
 
 `--max-key-bytes` and `--max-value-bytes` limit new SETs. GET accepts keys up to the fixed format limit (1 MiB), so changing SET limits between restarts does not hide stored entries. GET still obeys request-size, header, connection, deadline, and in-flight byte limits. Stored values may exceed a lowered SET value limit, subject to the in-flight byte budget.
 

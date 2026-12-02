@@ -151,7 +151,7 @@ pub fn ownership(binary: &Path) -> Result<()> {
     )?;
     equal(
         "no log installed in foreign directory",
-        f.data.join("append.log").exists(),
+        f.data.join("append.aof").exists(),
         false,
     )?;
 
@@ -161,7 +161,7 @@ pub fn ownership(binary: &Path) -> Result<()> {
     f.refuse(&[])?;
     equal(
         "LOCK-only refusal did not initialize",
-        f.data.join("append.log").exists(),
+        f.data.join("append.aof").exists(),
         false,
     )?;
     std::fs::remove_file(lock)?;

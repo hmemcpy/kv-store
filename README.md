@@ -12,7 +12,7 @@ The server accepts the binary-safe RESP2 `GET key` and `SET key value` subset on
 
 Disk durability assumes the local filesystem and device honor successful file and directory synchronization. A timeout or lost reply can mean an unknown outcome; retrying is another unconditional write. Checksum failures stop startup. Only an incomplete final record is repairable under the stated crash model; deletion of whole records cannot be detected.
 
-The dataset fits in RAM. `append.log` grows without a configured cap; overwrites retain history, and restart does not reclaim it. There is no compaction, rollover, versioning, or backward compatibility. Use a fresh data directory, not files from another layout. Physical write or sync failure disables writes; GET continues from the published map. [Offline compaction and rollover](docs/architecture.md#7-compaction) are proposed extensions, not available commands. Authentication, distribution, replication, and huge streamed values are also outside the supported baseline.
+The dataset fits in RAM. `append.aof` grows without a configured cap; overwrites retain history, and restart does not reclaim it. There is no compaction, rollover, versioning, or backward compatibility. Use a fresh data directory, not files from another layout. Physical write or sync failure disables writes; GET continues from the published map. [Offline compaction and rollover](docs/architecture.md#7-compaction) are proposed extensions, not available commands. Authentication, distribution, replication, and huge streamed values are also outside the supported baseline.
 
 ## Documentation
 

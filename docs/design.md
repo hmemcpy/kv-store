@@ -26,7 +26,7 @@ A batch shares a synchronization operation. Each SET retains its own guarantee. 
 
 ## Components and ownership
 
-Connection workers send SET jobs to a bounded queue and read directly from tenant maps for GET. One writer consumes the queue, appends records to `append.log`, syncs it, publishes map updates, and completes the jobs.
+Connection workers send SET jobs to a bounded queue and read directly from tenant maps for GET. One writer consumes the queue, appends records to `append.aof`, syncs it, publishes map updates, and completes the jobs.
 
 A tenant map is a heap-allocated HashMap behind an RwLock, shared through Arc. GET clones an Arc to immutable value bytes and releases the lock before socket output. The writer exclusively owns the append handle and is the only normal-operation mutator of tenant maps. The listener acquires a connection slot before creating a thread.
 
@@ -106,11 +106,11 @@ A timeout or lost reply is an unknown outcome. Retrying is another unconditional
 
 ## AOF and recovery
 
-`append.log` contains consecutive SET records with no file header or version. A record contains a fixed-size header with tenant ID and key/value lengths, followed by key and value bytes and a record checksum. The log grows with every accepted append, including overwrites.
+`append.aof` contains consecutive SET records with no file header or version. A record contains a fixed-size header with tenant ID and key/value lengths, followed by key and value bytes and a record checksum. The log grows with every accepted append, including overwrites.
 
 There are two CRC32C checksums per record. A header checksum protects the lengths before recovery trusts them. A record checksum covers header and payload. Integers have explicit widths and byte order. Neither native Rust layout nor pointer values are persisted.
 
-Recovery opens only `append.log` and replays records in order. Checksums and format bounds are validated before constructing replayable records. Changing admission settings does not discard stored data. If recovered data exceeds a new quota, retain it and reject growth until usage is acceptable. Unrelated files are left untouched.
+Recovery opens only `append.aof` and replays records in order. Checksums and format bounds are validated before constructing replayable records. Changing admission settings does not discard stored data. If recovered data exceeds a new quota, retain it and reject growth until usage is acceptable. Unrelated files are left untouched.
 
 A log can end in an incomplete final record. Truncate that tail to the last valid boundary and sync before appending or serving. A complete header or record with a checksum failure stops recovery. Sync the recovered log even without truncation: complete records may still be in the OS cache after a process crash.
 

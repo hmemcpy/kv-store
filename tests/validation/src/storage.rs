@@ -283,7 +283,7 @@ pub fn append_history(binary: &Path) -> Result<()> {
             names,
             vec![
                 std::ffi::OsString::from("LOCK"),
-                std::ffi::OsString::from("append.log"),
+                std::ffi::OsString::from("append.aof"),
             ],
         )?;
     }

@@ -55,11 +55,11 @@ fn existing_lock_without_log_is_not_an_empty_directory() -> Result<()> {
         panic!("a pre-existing LOCK must not initialize a store without a log");
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert!(!stale.0.join("append.log").exists());
+    assert!(!stale.0.join("append.aof").exists());
 
     let empty = DataDir::new()?;
     let engine = Engine::start(config(&empty.0, &[])?)?;
-    assert!(empty.0.join("append.log").is_file());
+    assert!(empty.0.join("append.aof").is_file());
     assert!(Engine::start(config(&empty.0, &[])?).is_err());
     engine.stop()?;
     Engine::start(config(&empty.0, &[])?)?.stop()?;
@@ -174,7 +174,7 @@ fn shutdown_drains_accepted_writes_with_bounded_batches() -> Result<()> {
     ));
     let encoded: usize = values.iter().map(|value| 24 + 1 + value.len()).sum();
     assert_eq!(
-        fs::metadata(data.0.join("append.log"))?.len(),
+        fs::metadata(data.0.join("append.aof"))?.len(),
         encoded as u64
     );
     let mut reservation = store.reserve();

@@ -20,7 +20,7 @@ fn checksum(buffer: &mut Vec<u8>) {
 }
 
 pub fn log(dir: &Path) -> PathBuf {
-    dir.join("append.log")
+    dir.join("append.aof")
 }
 
 pub fn record(tenant: u64, key: &[u8], value: &[u8]) -> Result<Vec<u8>> {

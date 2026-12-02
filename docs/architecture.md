@@ -85,7 +85,7 @@ For `SET greeting "hello"`:
 
 1. **Decode and admit.** The decoder checks lengths and reserves bytes before reading each body. `Store::try_set` checks the write's bounds and reservation, then tries the bounded queue. Queue admission is not a commit.
 2. **Plan.** The writer takes one job and drains already waiting jobs up to the batch cap. It checks quota changes in order, including earlier writes to the same key in that batch, and reserves map capacity before append.
-3. **Append and sync.** It encodes accepted records into `append.log` and synchronizes the file. A batch shares one sync; sparse traffic is not deliberately delayed to fill it.
+3. **Append and sync.** It encodes accepted records into `append.aof` and synchronizes the file. A batch shares one sync; sparse traffic is not deliberately delayed to fill it.
 4. **Publish.** After sync succeeds, the writer briefly takes the tenant's write lock and updates the map in order. It holds no map lock during disk I/O.
 5. **Complete and reply.** The writer releases temporary charges and invokes completion callbacks. The connection sends OK, then handles its next command.
 
@@ -135,12 +135,12 @@ Append or sync errors disable further writes. Reads may continue from the publis
 
 ## 6. Recovery
 
-`append.log` is a sequence of SET records in writer order. Each record contains a tenant ID, key/value lengths, a header checksum, the bytes, and a record checksum. There is no file header, version, manifest, or segment list. `LOCK` provides exclusive ownership; unrelated files are neither replayed nor deleted.
+`append.aof` is a sequence of SET records in writer order. Each record contains a tenant ID, key/value lengths, a header checksum, the bytes, and a record checksum. There is no file header, version, manifest, or segment list. `LOCK` provides exclusive ownership; unrelated files are neither replayed nor deleted.
 
 Before serving, the server:
 
 1. Acquires an OS-backed exclusive lock on the directory. A leftover `LOCK` file alone does not establish ownership.
-2. Replays `append.log` from the beginning. Each record checks both its length header and its contents; the latest record for each tenant/key wins.
+2. Replays `append.aof` from the beginning. Each record checks both its length header and its contents; the latest record for each tenant/key wins.
 3. Truncates only an incomplete final record. Bad checksums, impossible lengths, or a missing log in an established directory stop startup.
 4. Syncs the recovered file before exposing values, even if no truncation was needed. A killed process may leave complete but unsynced bytes in the OS cache. The directory is also synced before serving.
 
@@ -179,7 +179,7 @@ Every successful SET adds encoded bytes to the same file, even when it replaces 
 1. Hold the same exclusive directory lock, replay the log, and keep the latest value for every tenant/key, including tenants not currently served.
 2. Ensure enough memory and disk space for the old and replacement files to coexist. If space is insufficient, leave the database intact.
 3. Write the latest values as checksummed records to a new temporary file in the same directory and sync it.
-4. Atomically rename the replacement over `append.log`, then sync the directory. Before that sync, either complete log must recover the same state. Do not resume writes until installation is durable.
+4. Atomically rename the replacement over `append.aof`, then sync the directory. Before that sync, either complete log must recover the same state. Do not resume writes until installation is durable.
 5. On an uncertain installation, stop maintenance and inspect recovery state. Temporary-file ownership and cleanup would belong to that command, not the normal append path.
 
 This command is not implemented. Validation would need interruption tests around file sync, rename, and directory sync, repeated restart, multi-tenant retention, and memory/disk failures.

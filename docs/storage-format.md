@@ -5,7 +5,7 @@ All integers are unsigned and little-endian. CRCs are CRC-32C (Castagnoli), refl
 ## Files
 
 - `LOCK`: persistent file used for the exclusive OS lock. Its presence does not mean a process owns the directory.
-- `append.log`: consecutive SET records starting at byte zero. An empty store has an empty log. There is no file header, manifest, rollover, or compaction. Other files are left untouched.
+- `append.aof`: consecutive binary SET records starting at byte zero. AOF means append-only file; this format is not Redis-compatible. An empty store has an empty log. There is no file header, manifest, rollover, or compaction. Other files are left untouched.
 
 ## AOF record
 

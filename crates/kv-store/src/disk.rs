@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const LOG_NAME: &str = "append.log";
+const LOG_NAME: &str = "append.aof";
 const LOCK_NAME: &str = "LOCK";
 
 pub(crate) struct Directory {
@@ -74,7 +74,7 @@ impl Directory {
         let path = self.path.join(LOG_NAME);
         match fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_file() => {
-                return Err(format::invalid("append.log is not a regular file"));
+                return Err(format::invalid("append.aof is not a regular file"));
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
