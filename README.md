@@ -4,7 +4,7 @@ A small durable Rust key-value store with a separate read path and a segmented a
 
 The main path is the blocking server and client/console. `cargo build` builds only those two packages. Only operational code lives in `crates/`; maintained tests, the subprocess validator, and the independent persistence model live in root `tests/`.
 
-The [comparison record](docs/comparison-matrix.md) gives measurements, source revisions, and limitations. Experiment sources are available at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9); the current binaries have no experimental modes, fault controls, or metrics exporter.
+The architecture's **alternatives considered** Q&A records measured tradeoffs and the reasons for adopting or rejecting each approach. It links to historical evidence without retaining benchmark code, run guides, or timing outputs in this checkout. Current binaries have no experimental modes, fault controls, or metrics exporter.
 
 ## Contract
 
@@ -18,7 +18,7 @@ The dataset fits in RAM. Compaction is deliberately omitted: overwrites consume 
 
 - [Architecture](docs/architecture.md): contracts, ownership, request paths, recovery, compaction, and limits, with inline reviewer questions and assignment quotes.
 - [Expectations vs reality](docs/expectations-vs-reality.md): questions indexed by design topic.
-- [Design specification](docs/design.md): invariants and comparative validation plan.
+- [Design specification](docs/design.md): invariants and correctness requirements.
 - [Validation coverage](docs/validation.md): checks and their limits.
 
 ## Build and validate

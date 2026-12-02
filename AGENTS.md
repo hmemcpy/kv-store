@@ -1,6 +1,6 @@
 # KV store
 
-- The original specification is `docs/design.md`. Preserve its correctness requirements. The owner retired experiments and benchmark drivers after completing the comparisons; their guides and results are historical, not required current build targets. `docs/interfaces.md` defines the supported subprocess interface.
+- Preserve the correctness requirements in `docs/design.md`. Keep benchmark findings and adoption/rejection reasons in the alternatives-considered Q&A in `docs/architecture.md`, with evidence linked to Git history. Benchmark drivers, experimental variants, run guides, and raw timing outputs are outside the maintained implementation. `docs/interfaces.md` defines the supported subprocess interface.
 
 - Run `bash .agents/setup` when Rust is absent. Use Rust 1.91.1 and safe Rust in every target; each crate root must forbid unsafe code and inherit the workspace lints. Production code must not use `unwrap()` or `expect()`. The owner permits `unwrap()` in tests; scope any Clippy allowance to test code. Tests may also return `Result`. `expect()` remains denied. The owner approved Tokio in tests and the TCP connection layer, and clap/anyhow for the console. Keep disk synchronization on the dedicated writer, outside async runtime workers. Other dependencies need an explicit reason and any approval required by the design.
 

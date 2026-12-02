@@ -1,6 +1,6 @@
 # A small, durable key-value store
 
-Design specification and comparative validation plan. The [architecture overview](architecture.md) describes the implementation, measured tradeoffs, and assignment requirements. Experimental interfaces below apply to the [comparison sources](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9), not the current binaries. See [validation coverage](validation.md) for supported checks and gaps.
+The [architecture overview](architecture.md) describes the implementation, alternatives considered, measured tradeoffs, and assignment requirements. This specification defines the correctness requirements. See [validation coverage](validation.md) for supported checks and gaps.
 
 ## Scope and assumptions
 
@@ -8,7 +8,7 @@ The single-node store exposes GET and SET. Explicit concurrency and recovery gua
 
 The server runs on one machine and binds to loopback. All local clients are trusted and share one configured, stable tenant ID. Internally, a tenant registry maps IDs to stores, and persisted records contain that ID. Multiple authenticated tenants and distribution are future extensions. The live dataset fits in RAM. Keys and values are byte sequences.
 
-The baseline uses Rust's standard library, blocking TCP connections, and a dedicated writer thread. Compaction is omitted: overwritten records consume disk budget until writes must be refused. The optional Tokio connection layer uses the same writer and guarantees and is outside the default build. Numeric limits below are starting assumptions; the [comparison record](comparison-matrix.md) gives measurements and their limits.
+The baseline uses Rust's standard library, blocking TCP connections, and a dedicated writer thread. Compaction is omitted: overwritten records consume disk budget until writes must be refused. The optional Tokio connection layer uses the same writer and guarantees and is outside the default build. Numeric limits below are starting assumptions; the [resource-limit Q&A](architecture.md#8-resource-limits) gives measurements and their limits.
 
 The durability promise assumes a local filesystem and storage device that honor successful file and directory synchronization. Later storage damage is a separate failure mode. Checksums detect accidental corruption with finite probability.
 
@@ -71,7 +71,7 @@ The protocol is a documented GET/SET subset. Redis clients that automatically se
 
 ## Rust design requirements
 
-Use idiomatic safe Rust throughout the server, integration harness, and benchmark variants. Forbid unsafe code in project crates with `#![forbid(unsafe_code)]`. Prohibit `unwrap()` and `expect()` in production and benchmark code. Tests may use `unwrap()` with Clippy allowances scoped to test code; `expect()` is prohibited. Use Clippy's `unwrap_used` and `expect_used` deny lints alongside formatting and compiler checks. Test functions can return Result and use assertions to describe expected behavior. Production control flow must handle invalid input, channel closure, poisoned locks, and I/O failure explicitly. Avoid unchecked indexing, lossy length conversions, and panic-based handling of expected failures.
+Use idiomatic safe Rust throughout the server and integration harness. Forbid unsafe code in project crates with `#![forbid(unsafe_code)]`. Prohibit `unwrap()` and `expect()` in production code. Tests may use `unwrap()` with Clippy allowances scoped to test code; `expect()` is prohibited. Use Clippy's `unwrap_used` and `expect_used` deny lints alongside formatting and compiler checks. Test functions can return Result and use assertions to describe expected behavior. Production control flow must handle invalid input, channel closure, poisoned locks, and I/O failure explicitly. Avoid unchecked indexing, lossy length conversions, and panic-based handling of expected failures.
 
 The type-driven approach follows Alexis King's “Parse, don't validate”. Boundary functions preserve established facts in their return types. A successful check followed by returning the original unrestricted representation loses that information. Private fields, fallible constructors, and exhaustive matching carry the invariant into subsequent operations. [Parse, don't validate](https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/)
 
@@ -89,11 +89,11 @@ The type-driven approach follows Alexis King's “Parse, don't validate”. Boun
 
 Use ownership and borrowing to express resource lifetimes. Move a SET's owned bytes into its job and eventually into storage. Borrow slices for encoding and lookup. Clone Arc handles where a reader must outlive the map lock. Hold lock guards in short lexical scopes. Keep filesystem and socket operations outside map locks. Prefer safe standard-library synchronization over custom atomic pointer or memory-reclamation implementations.
 
-Keep transformations such as command parsing, record encoding, quota calculations, and manifest construction pure where practical. Put network, disk, clock, and synchronization effects behind small interfaces that support the planned integration fault injection. Introduce traits where there is an actual alternative or boundary to substitute. Use ordinary structs, enums, methods, iterators, and explicit loops as appropriate, with abstractions proportional to the invariant they enforce.
+Keep transformations such as command parsing, record encoding, quota calculations, and manifest construction pure where practical. Keep network and disk effects in their owning modules. Introduce traits only where the supported implementation needs substitution. Use ordinary structs, enums, methods, iterators, and explicit loops as appropriate, with abstractions proportional to the invariant they enforce.
 
 Represent fallible operations with Result and typed error enums, implement Display and std::error::Error, and propagate failures with context. Preserve the distinction between a definite rejection and an uncertain outcome through every layer. Types constrain legal transitions, while runtime I/O results and integration tests establish that effects happened. Quotas, available disk space, and filesystem state change over time and require coordinated runtime checks.
 
-Review gates include cargo fmt, cargo check, and cargo clippy across all targets with unsafe forbidden and unwrap/expect denied except the test-only unwrap allowance. Compile-fail tests check selected public construction and state-transition restrictions. Integration tests cover observable invariants and failure paths. Benchmark variants follow these safety rules as well. A speed advantage obtained by weakening safety or durability must be identified as a changed contract.
+Review gates include cargo fmt, cargo check, and cargo clippy across all targets with unsafe forbidden and unwrap/expect denied except the test-only unwrap allowance. Compile-fail tests check selected public construction and state-transition restrictions. Integration tests cover observable invariants and failure paths. A speed advantage obtained by weakening safety or durability must be identified as a changed contract.
 
 ## Admission, batching, and failure results
 
@@ -157,64 +157,6 @@ Exercise binary payloads, empty keys and values, split delimiters, pipelining, l
 Killing a process leaves the OS page cache intact. Power-loss testing must separately model which file contents and directory changes became durable, including both possible manifest outcomes before directory synchronization.
 
 Expected write limits are synchronization latency and disk bandwidth. Large batches can increase publication lock time. Checksumming, hashing, allocation, and byte copies may become visible for large payloads. Performance results are historical measurements, not current acceptance thresholds or hardware capacity guarantees.
-
-## Required comparative validation
-
-The following is the historical comparison plan for the source-pinned [comparison record](comparison-matrix.md), including compaction alternatives. These experiments are not supported runtime modes or requirements for the assignment's end-to-end demo. Benchmarks establish advantages within measured conditions. Correctness comes from explicit invariants, history checks, and recovery tests, with the fault model stated.
-
-Use a common subprocess and loopback-client harness. Each alternative must exercise the complete request path and preserve the same workload, resource budget, and guarantees wherever possible. Where an alternative changes guarantees, report that difference alongside its timings. Comparison variants can be separate experimental binaries or narrow interchangeable components. They need not become supported runtime modes. A few variants can cover several related decisions, with individual experiments isolating one change at a time.
-
-### Architecture comparison matrix
-
-| Decision | Alternative to exercise | Integration scenario and evidence |
-|---|---|---|
-| One writer owning the log | Several submitting workers serialized by a log mutex | Concurrent writes to shared and disjoint keys. Check recovered order and completed-operation histories. Measure throughput, queueing, contention, and sync count under an equivalent batching policy. |
-| Reads independent of the writer | A single command loop owning the maps | Pause sync and issue GETs from other connections. Verify returned values and whether reads complete. Benchmark normal disk behavior separately from injected stalls. |
-| RwLock per tenant | Mutex per tenant | Read-heavy, write-heavy, and mixed traffic. Compare GET/SET tails, lock wait, publication time, and throughput. Include low contention where a simpler mutex may win. |
-| Lock scope | One global map lock or several key partitions per tenant | Compare one hot tenant, several tenants, and one hot key. Confirm isolation and ordering. Measure the benefit and bookkeeping cost of finer locking. The test fixture binds trusted listeners to configured tenants. |
-| Mutable maps with locks | Immutable snapshots with atomic publication | Read-heavy workloads with overwrite and insertion separately. Check readers observe committed values. Measure snapshot construction, allocation, peak memory, and read tails. Specify the map representation so publication and copying costs are attributable. |
-| HashMap | BTreeMap | Exact-key requests with short/long keys and growing datasets. Check equivalent results and recovery. Measure lookup/update latency, allocation, memory, and growth-related pauses. |
-| Arc-shared values | Copying a value while holding the read lock | Sweep value sizes and slow readers. Measure lock hold time, bytes copied, allocation, and old-value retention. |
-| Bounded MPSC job channel | A bounded Mutex/Condvar queue | Hold the writer, fill each queue, and disconnect senders. Assert definite rejection and correct completion of accepted jobs. Measure queue overhead and throughput at increasing connection counts. |
-| Message count plus byte admission | Message count alone | Send maximum-sized values and incomplete uploads while storage is paused. Measure peak memory and rejection behavior. Verify rejected writes are absent after restart. |
-| Blocking connection threads | Async connection tasks with the same writer | Sweep idle connections, active connections, and slow clients. Record threads, CPU, RSS, latency, and rejection rate. Tokio has been explicitly approved for this comparison and for the TCP connection layer. |
-| Opportunistic batching | Sync per SET and a short timed batching window | Light traffic, bursts, and sustained load. Measure syncs per write, throughput, and latency from scheduled arrival. Confirm the same durability guarantees. |
-| Ordered batch publication | Coalescing repeated keys within a batch | Repeated-key and distinct-key batches. Check histories and recovered final values. Compare map work, allocation, and lock hold time. |
-| Publish after sync | Publish before sync | Delay or fail sync and issue a concurrent GET. Demonstrate which values become observable and whether an observed value can disappear after a modeled crash. Record the semantic difference. |
-| Sync before OK | Periodic/background sync | Compare write latency and throughput, then crash in the acknowledgement-to-sync window. Quantify acknowledged data at risk. Label the weaker durability contract explicitly. |
-| Sequential commands per connection | Concurrent dispatch on one connection | Pipeline SET followed by GET and delay SET publication. Verify which design preserves session order and what coordination concurrent dispatch requires. |
-
-### Storage and boundary comparison matrix
-
-| Decision | Alternative to exercise | Integration scenario and evidence |
-|---|---|---|
-| Two record checksums | One trailing checksum | Corrupt a length so it remains below the size cap but points past EOF. Restart and compare fail-closed behavior with accidental tail truncation. Measure checksum CPU and record overhead on normal traffic. |
-| Checksummed records | Length-only records | Flip a payload byte and restart. Verify whether silent value corruption is detected. Record normal encoding and recovery cost. |
-| Exact sealed lengths | Record checksums alone | Remove complete records from the end of a sealed segment. Verify detection despite the remaining records being individually valid. |
-| Repair incomplete active tails | Fail startup on every short tail | Interrupt final-record writes. Compare automatic availability and manual intervention while recording the assumptions each policy makes about storage damage. |
-| Ordered manifest | Discover segments by scanning filenames | Leave complete orphan outputs and interrupted rotations. Verify which files are replayed and whether acknowledged values survive. Exercise missing files and uncertain manifest installation. |
-| Online sealed-prefix compaction | Pause writes for a full rewrite and append forever | Run sustained overwrites. Measure write interruption, GET/SET tails, disk growth, rewrite bytes, peak memory, and restart time. Check writes arriving during compaction survive every switch boundary. |
-| Compaction headroom | Trigger near the hard disk limit | Constrain the test filesystem or inject space exhaustion. Verify rejection before append where budgeted and uncertain outcomes where the filesystem fails. Demonstrate whether compaction can complete. |
-| One AOF format per file with version dispatch | A decoder that assumes the latest format | Restart newer binaries against older fixtures, unsupported versions, and lowered admission limits. Verify readable historical data and explicit refusal of incompatible data. |
-| Exclusive data-directory ownership | Unprotected startup | Start two processes against disposable data. Confirm the protected variant refuses the second owner. Use controlled interleavings to demonstrate the competing-writer failure mode. |
-| RESP2 length-prefixed bytes | Line-delimited commands | Exercise embedded LF/CRLF, zero bytes, empty values, split reads, and pipelining. Document escaping or representation restrictions required by the alternative. |
-| Typed construction at boundaries | Raw byte vectors and repeated validation in handlers | Run the same malformed-input corpus through both paths. Verify no mutation occurs. Supplement with compile-fail checks for illegal construction, since runtime integration tests cannot establish compile-time restrictions. |
-| Explicit rejected/unknown outcomes | A generic failure response | Inject failure before append and after sync, then retry around another client's overwrite. Demonstrate what the client can infer and which retries can replace newer data. |
-| Trusted loopback binding | Certificate-authenticated tenant binding | Verify all accepted local connections share the configured tenant. In an optional authenticated prototype, exercise unmapped identities and renewal. Record provisioning cost and the different trust assumptions. |
-
-### Benchmark method and acceptance
-
-Run correctness and crash tests for every comparable variant before interpreting its performance. Collect invocation/completion histories and check per-key linearizability, including overlapping calls and uncertain outcomes. After restart, every acknowledged write must be represented or superseded. Definite rejections must have no effect.
-
-Use identical datasets, key distributions, payload sizes, connection counts, quota budgets, build profiles, and hardware. Record Rust version, OS, filesystem, storage device, CPU, memory, and configured synchronization policy. Pin variant source revisions and workload seeds. Run warmup and repeated trials, alternate variant order, and report variability. Distinguish warm-cache and cold-start results.
-
-Use both request/response clients and an open-loop load generator with scheduled arrivals. Include queueing and client-side delay in latency reporting so saturation does not disappear when clients slow their sending. Report offered, accepted, completed, and rejected operations separately, with p50/p95/p99 latency and enough samples to support the reported percentiles. Identify when the load generator itself saturates.
-
-Sweep load until latency grows or admission rejects work. Include sparse traffic, bursts, read-heavy and write-heavy mixes, hot keys, distinct inserts, maximum-size values, slow readers, and concurrent compaction. Record CPU, peak RSS, disk bytes, sync latency/count, allocation/copying where observable, queue occupancy, and lock hold/wait time. Instrumentation used for attribution should be applied consistently, and its overhead checked.
-
-A comparative result must state the workload, prediction, measured outcome, crossover point, and consequence for the decision. The chosen design may lose on low-load latency, memory, or implementation simplicity. If its intended advantage does not appear, revisit the decision. Numeric performance thresholds will be chosen after an initial baseline on the target machine and recorded before subsequent tuning comparisons.
-
-The deliverable for each decision is a runnable integration scenario, the alternative variant or controlled policy substitution, reproducible commands, and a short result table. Fault-injected demonstrations establish behavior under specified events. Subprocess kills establish process recovery. Power-loss claims require a persistence model or a crash-capable environment that can discard unsynced file and directory updates. Results and source revisions are in the [comparison record](comparison-matrix.md).
 
 ## Deferred extensions and references
 

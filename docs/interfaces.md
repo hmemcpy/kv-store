@@ -22,4 +22,4 @@ Neither server exports metrics. Both reject `--metrics-file` as an unknown optio
 
 `tests/persistence-model` contains an independent stable-storage model and history checker. It checks required ordering, possible power-loss outcomes, and bad-order counterexamples. A model alone does not prove that the filesystem implementation follows it; integration checks and code review connect the two. [Current validation coverage](validation.md) states the remaining gaps.
 
-The experiment guides describe the fault-control interface, variants, and comparison harness at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Those switches are not supported by the current binaries.
+Performance alternatives and their adoption or rejection are discussed in the [architecture Q&A](architecture.md). No benchmark or comparison runner is part of the supported interface.

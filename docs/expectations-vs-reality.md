@@ -1,6 +1,6 @@
 # KV store: expectations vs reality
 
-Questions and answers by topic in the [server architecture](architecture.md).
+Questions and answers by topic in the [server architecture](architecture.md). Its **alternatives considered** sections explain the choices, measured tradeoffs, and reasons for adoption or rejection.
 
 | Interview question | Read it in context |
 | --- | --- |
@@ -13,6 +13,6 @@ Questions and answers by topic in the [server architecture](architecture.md).
 | Why checksums, exact lengths, manifests, and a lock? Why sync during recovery? | [Durable history and restart](architecture.md#6-recovery) |
 | Why omit compaction? What happens when the log fills? How would offline maintenance work? | [Compaction](architecture.md#7-compaction) |
 | Did defaults hold up? Where does throughput stop scaling? Did Tokio help? | [Performance and limits](architecture.md#8-resource-limits) |
-| Which tradeoffs do the results support? Can we trust the benchmarks? What remains unverified? | [Evidence and open questions](architecture.md#validation) |
+| Which tradeoffs do the results support? Why keep correctness tests but not benchmarks? What remains unverified? | [Evidence and open questions](architecture.md#validation) |
 
-Detailed results and source pins: [comparison matrix](comparison-matrix.md), [core sweeps](core-sweeps.md), [sizing studies](benchmarks.md), [immutability study](immutability.md), [transport experiments](transport-experiments.md), [Tokio comparison](tokio-comparison.md), and [instrumentation control](instrumentation-overhead.md). Measurements apply to those revisions and workloads. [Validation coverage](validation.md) states the checks and gaps for the current binaries.
+Each answer links to the relevant evidence in Git history. Measurements apply to those revisions and workloads, not to every machine or later implementation. [Validation coverage](validation.md) states the maintained correctness checks and their gaps.
