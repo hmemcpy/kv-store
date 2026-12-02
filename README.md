@@ -24,21 +24,21 @@ bash scripts/check.sh
 
 This runs compiler, formatting, lint, unit/integration and compile-fail tests, 19 subprocess scenarios against each ordinary server, and rejection of removed experiment/fault-control flags. No experimental binary or historical checkout is required. See [validation coverage and limits](docs/validation.md): real process and filesystem failures replace some, but not all, precise fault-hook checks. Process kills and the persistence model do not certify physical power-loss behavior.
 
-Run either server with a new empty data directory:
+## End-to-end demo (blocking server)
+
+Use the blocking `kv-server` for the demo. In the first terminal, start it with a new empty data directory:
 
 ```sh
-cargo run --release -p kv-store --bin kv-server -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1
-# Or use the same storage engine with Tokio connections:
-cargo run --release -p kv-tokio-server --bin kv-tokio-server -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1
+cargo run --release -p kv-store --bin kv-server -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1 --io-timeout-ms 60000
 ```
 
 Run only one owner of a data directory. Type `shutdown` on the server's stdin for orderly draining. The server prints its bound address after durable initialization and recovery. See [storage format and options](docs/storage-format.md) and [subprocess validation](docs/validation.md).
 
-## Client and console
+### Connect the console
 
 The standalone `kv-client` crate provides a blocking, binary-safe Rust client. Its console uses clap for options and anyhow for error context. Both server implementations use the same protocol; validation reuses this client. See [the client API and console guide](crates/client/README.md) for reply types, timeouts, error handling and byte escapes.
 
-For time to type commands, start the server with `--io-timeout-ms 60000`; its default idle/request deadline is five seconds. With a server running, start the console in another terminal:
+The demo's `--io-timeout-ms 60000` allows a minute to type each command; the server's default idle/request deadline remains five seconds. Start the console in a second terminal:
 
 ```sh
 cargo run -p kv-client --bin kv-cli -- --addr 127.0.0.1:6379
@@ -55,5 +55,9 @@ kv> QUIT
 ```
 
 Commands can also come from piped stdin. `QUIT` and EOF close the client, not the server. The client never retries a write automatically; a lost acknowledgement may mean the write committed.
+
+To check persistence, type `shutdown` in the server terminal, then rerun the same server command with the same data directory. Reconnect the console and run `GET greeting`; it should still return `"hello world"`.
+
+Tokio remains an optional TCP layer, not the demo path. Both servers continue to run through the correctness checks in `scripts/check.sh`.
 
 The common process interface is documented in [docs/interfaces.md](docs/interfaces.md). Neither server has fault controls or experimental modes. Killing a process leaves the OS cache intact; the separate persistence model checks possible stable-storage outcomes, not the behavior of a physical device.

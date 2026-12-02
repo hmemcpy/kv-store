@@ -49,10 +49,10 @@ Empty keys and values are supported. `Bulk(Some(vec![]))` is distinct from `Bulk
 
 The configured timeout applies separately to connection establishment, each complete send, and each complete reply read. A request can therefore take approximately twice that timeout after connection. Console input has no client-side idle timeout, but the server's existing connection deadline still applies while the user thinks.
 
-The server defaults to a five-second idle/request deadline. For human console sessions, start it with a longer deadline, for example:
+The end-to-end demo uses the blocking server. It defaults to a five-second idle/request deadline; for human console sessions, use a longer deadline and bind to the console's address:
 
 ```sh
-cargo run -p kv-store --bin kv-server -- --data-dir ./data --io-timeout-ms 60000
+cargo run -p kv-store --bin kv-server -- --data-dir ./data --bind 127.0.0.1:6379 --io-timeout-ms 60000
 ```
 
 This allows up to a minute to type each command. It changes that server invocation only, not the default or the client's response timeout.
