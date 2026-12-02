@@ -1,18 +1,21 @@
 # kv-store
 
-A small durable Rust key-value store with a separate read path and one append-only file. The [server architecture](docs/architecture.md) explains the design and maps the assignment requirements to the implementation.
+A small Rust key-value store with GET, SET, and persistence across restart. Current values live in memory; writes go to one binary append-only file, `append.aof`.
 
-The main path is the blocking server and client/console. `cargo build` builds only those two packages. Only operational code lives in `crates/`; maintained tests, the subprocess validator, and the independent persistence model live in root `tests/`.
+Start with the [architecture walkthrough](docs/architecture.md). It links each component to its code and keeps interview questions beside the relevant design choices. The [demo below](#end-to-end-demo-blocking-server) uses the blocking server and console. `cargo build` builds only those two packages.
 
-The architecture's **alternatives considered** Q&A records measured tradeoffs and the reasons for adopting or rejecting each approach. It links to historical evidence without retaining benchmark code, run guides, or timing outputs in this checkout. Current binaries have no experimental modes, fault controls, or metrics exporter.
+Operational code lives in `crates/`. Correctness tests and the subprocess validator live in `tests/`. Performance comparisons are recorded in the architecture Q&A with links to Git history; benchmark code is not maintained here.
 
 ## Contract
 
-The server accepts the binary-safe RESP2 `GET key` and `SET key value` subset on trusted loopback connections. Empty keys and values are valid. A successful SET means its log record was synced and the map updated. A later overwrite may already have replaced it when the reply arrives. Missing is distinct from an empty value.
+- GET and SET use Redis's RESP2 wire format, but the server is not a full Redis implementation. Keys and values are bytes; empty differs from missing.
+- OK follows file sync and the memory-map update. A later overwrite may replace the value before the reply arrives.
+- Connections run commands in order. Other connections can read committed values while the writer waits for disk.
+- Clients are trusted and connect only over loopback. The live dataset fits in RAM.
 
-Disk durability assumes the local filesystem and device honor successful file and directory synchronization. A timeout or lost reply can mean an unknown outcome; retrying is another unconditional write. Checksum failures stop startup. Only an incomplete final record is repairable under the stated crash model; deletion of whole records cannot be detected.
+Durability assumes the filesystem and device honor sync. A lost reply leaves the write's outcome uncertain; the client does not retry automatically. Checksums detect damaged records, but not deletion of whole records. Recovery repairs only an incomplete final record. [Guarantees and limits](docs/design.md).
 
-The dataset fits in RAM. `append.aof` grows without a configured cap; overwrites retain history, and restart does not reclaim it. There is no compaction, rollover, versioning, or backward compatibility. Use a fresh data directory, not files from another layout. Physical write or sync failure disables writes; GET continues from the published map. [Offline compaction and rollover](docs/architecture.md#7-compaction) are proposed extensions, not available commands. Authentication, distribution, replication, and huge streamed values are also outside the supported baseline.
+The AOF grows without a cap. There is no compaction, rollover, format migration, authentication, or replication. Use a fresh directory for the first run. Append or sync failure disables writes; GET can still read the last published map. [Omissions and possible extensions](docs/architecture.md#7-compaction).
 
 ## Documentation
 
@@ -29,7 +32,7 @@ GitHub hosts the repository only; there is no CI or GitHub Actions compute. Run 
 bash scripts/check.sh
 ```
 
-This runs compiler, formatting, lint, unit/integration and compile-fail tests, 16 subprocess scenarios against each server, and rejection of unsupported experiment, fault-control, and metrics flags. It uses the whole workspace, including the optional transport. No experimental binary or historical checkout is required. See [validation coverage and limits](docs/validation.md). Process kills and the persistence model do not certify physical power-loss behavior.
+This checks formatting, compilation, Clippy, Rust tests, and 16 subprocess scenarios against each server, including Tokio. See [validation coverage and limits](docs/validation.md). Restart tests and the independent persistence model do not certify physical power-loss behavior.
 
 ## End-to-end demo (blocking server)
 
@@ -65,7 +68,7 @@ Commands can also come from piped stdin. `QUIT` and EOF close the client, not th
 
 To check persistence, type `shutdown` in the server terminal, then rerun the same server command with the same data directory. Reconnect the console and run `GET greeting`; it should still return `"hello world"`.
 
-The common process interface is documented in [docs/interfaces.md](docs/interfaces.md). Neither server has fault controls or experimental modes. Killing a process leaves the OS cache intact; the separate persistence model checks possible stable-storage outcomes, not the behavior of a physical device.
+The [process interface](docs/interfaces.md) lists startup options, readiness output, and shutdown behavior.
 
 <details>
 <summary>Optional Tokio transport (outside the default build)</summary>

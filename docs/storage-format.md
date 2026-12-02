@@ -20,7 +20,9 @@ All integers are unsigned and little-endian. CRCs are CRC-32C (Castagnoli), refl
 
 Each record adds 24 bytes beyond its key and value. Recovery reads from byte zero, with later records replacing earlier values for the same tenant/key. It repairs only a short last header or a short last body/checksum following a verified header. A header checksum mismatch, out-of-format length, or record checksum mismatch fails startup without modifying the log. Repair truncates to the last complete record. Recovery syncs the log before serving even when no truncation was needed, then syncs the directory.
 
-The server only initializes an empty directory. It may create `LOCK` itself before checking the directory, but it does not treat a pre-existing `LOCK` without a log as a fresh store. Initialization creates and syncs the log and its directory before serving. The baseline targets a local filesystem with OS file locking and file/directory sync, tested on Linux. Removing whole records or truncating acknowledged data is outside the crash model and may be undetectable; see [recovery limits](architecture.md#6-recovery).
+The server only initializes an empty directory. It may create `LOCK` itself before checking the directory, but it does not treat a pre-existing `LOCK` without a log as a fresh store. Initialization creates and syncs the log and its directory before serving. The implementation targets a local filesystem with OS file locking and file/directory sync, tested on Linux. Removing whole records or truncating acknowledged data is outside the crash model and may be undetectable; see [recovery limits](architecture.md#6-recovery).
+
+**Implementation:** [record encoding and checks](../crates/kv-store/src/format.rs), [file creation and recovery](../crates/kv-store/src/disk.rs).
 
 ## Serving limits and disk space
 
@@ -36,7 +38,7 @@ The default bind address is `127.0.0.1:0` and the default tenant is 1. Run with 
 | Batch cap | 4 MiB |
 | Socket I/O timeout | 5 seconds |
 
-Every SET consumes log space, including same-size or shrinking overwrites. There is no application limit on log size. Filesystem capacity and file-size limits can cause append or sync failure, which reports an uncertain outcome and disables later writes. GET remains available from the published map; restarting does not reclaim obsolete records. Compaction and rollover are [deliberately omitted extensions](architecture.md#7-compaction).
+Every successful SET consumes log space, including same-size or shrinking overwrites. There is no application limit on log size. Filesystem capacity and file-size limits can cause append or sync failure, which reports an uncertain outcome and disables later writes. GET remains available from the published map; restarting does not reclaim obsolete records. Compaction and rollover are [deliberately omitted extensions](architecture.md#7-compaction).
 
 ## Controls
 

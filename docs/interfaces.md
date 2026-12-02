@@ -4,15 +4,26 @@ Both `kv-server` (package `kv-store`) and `kv-tokio-server` use this interface a
 
 ## Server
 
-Start with `kv-server --data-dir DIR --bind 127.0.0.1:0 --tenant 1`. Print `LISTENING IP:PORT` to stdout only after recovery and durable initialization. Bind only loopback. Log diagnostics to stderr. Refuse nonempty uninitialized directories. An empty directory is eligible for initialization; a newly created ownership lock does not make it nonempty, but a pre-existing LOCK without `append.aof` fails closed. Use the standard library's OS-backed file locking.
+Start with `kv-server --data-dir DIR --bind 127.0.0.1:0 --tenant 1`. The server prints `LISTENING IP:PORT` to stdout only after recovery and durable initialization. Diagnostics go to stderr. Port zero lets the OS choose a free port; only loopback addresses are accepted.
 
-Numeric options for limits: `--max-connections`, `--max-key-bytes`, `--max-value-bytes`, `--max-request-bytes`, `--max-header-bytes`, `--max-arguments`, `--queue-capacity`, `--inflight-bytes`, `--tenant-quota-bytes`, `--node-quota-bytes`, `--batch-bytes`, and `--io-timeout-ms`. Byte quotas count key plus value bytes. Reject invalid configuration rather than silently normalizing it. Fixed format bounds are independent of configurable admission limits.
+Options use separate name/value arguments, such as `--max-connections 128`. Unknown, repeated, or invalid options stop startup. The server does not use the console's clap parser. [`Config::parse`](../crates/kv-store/src/config.rs) defines these limits:
+
+| Area | Options |
+| --- | --- |
+| Connections and queue | `--max-connections`, `--queue-capacity` |
+| Request framing | `--max-key-bytes`, `--max-value-bytes`, `--max-request-bytes`, `--max-header-bytes`, `--max-arguments` |
+| Memory | `--inflight-bytes`, `--tenant-quota-bytes`, `--node-quota-bytes` |
+| Batching and deadlines | `--batch-bytes`, `--io-timeout-ms` |
+
+Byte quotas count key plus value bytes. Fixed storage bounds are independent of configurable admission limits. [Defaults](storage-format.md#serving-limits-and-disk-space).
 
 Both servers append to one unbounded `append.aof`. Neither performs compaction or rollover. Physical append or sync failure returns `OUTCOME_UNKNOWN` and disables later writes. No disk-budget option or rejection code is defined.
 
 `--max-key-bytes` and `--max-value-bytes` limit new SETs. GET accepts keys up to the fixed format limit (1 MiB), so changing SET limits between restarts does not hide stored entries. GET still obeys request-size, header, connection, deadline, and in-flight byte limits. Stored values may exceed a lowered SET value limit, subject to the in-flight byte budget.
 
-For orderly shutdown, accept a line `shutdown` on stdin. EOF alone does not stop serving. Shutdown stops admission, wakes or times out blocked connections, drains accepted writes, and joins workers. Process kill is a separate test.
+Fresh storage requires an empty directory. A newly created `LOCK` is allowed, but an existing `LOCK` without `append.aof` stops startup. The server uses the standard library's OS-backed file lock. See [creation and recovery](../crates/kv-store/src/disk.rs).
+
+A line `shutdown` on stdin starts orderly shutdown. EOF alone does not stop serving. Shutdown stops admission, wakes or times out blocked connections, drains accepted writes, and joins workers. It does not impose a timeout on disk sync. See the [blocking connection loop](../crates/kv-store/src/server.rs) and [engine shutdown](../crates/kv-store/src/engine.rs).
 
 Neither server exports metrics. Both reject `--metrics-file` as an unknown option. Admission byte accounting enforces resource limits.
 
