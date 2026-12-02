@@ -6,7 +6,7 @@ This is an interview design for a single-node store exposing GET and SET. The go
 
 The server runs on one machine and binds to loopback. All local clients are trusted and share one configured, stable tenant ID. Internally, a tenant registry maps IDs to stores, and persisted records contain that ID. Multiple authenticated tenants and distribution are future extensions. The live dataset fits in RAM. Keys and values are byte sequences.
 
-The baseline uses Rust's standard library, blocking TCP connections, a dedicated writer thread, and a background compactor. Suggested numeric limits below are starting assumptions. No throughput or latency claims have been measured.
+The initial baseline uses Rust's standard library, blocking TCP connections, a dedicated writer thread, and a background compactor. The owner subsequently approved Tokio in tests, benchmarks, and the TCP connection layer. The blocking baseline remains a comparison reference, and an async connection layer retains the dedicated writer and the same guarantees. Suggested numeric limits below are starting assumptions. No throughput or latency claims have been measured.
 
 The durability promise assumes a local filesystem and storage device that honor successful file and directory synchronization. Later storage damage is a separate failure mode. Checksums detect accidental corruption with finite probability.
 
@@ -71,7 +71,7 @@ The protocol is a documented GET/SET subset. Redis clients that automatically se
 
 ## Rust design requirements
 
-Use idiomatic safe Rust throughout the server, integration harness, and benchmark variants. Forbid unsafe code in project crates with `#![forbid(unsafe_code)]`. Prohibit `unwrap()` and `expect()` in all targets, including tests. Use Clippy's `unwrap_used` and `expect_used` deny lints alongside formatting and compiler checks. Test functions can return Result and use assertions to describe expected behavior. Production control flow must handle invalid input, channel closure, poisoned locks, and I/O failure explicitly. Avoid unchecked indexing, lossy length conversions, and panic-based handling of expected failures.
+Use idiomatic safe Rust throughout the server, integration harness, and benchmark variants. Forbid unsafe code in project crates with `#![forbid(unsafe_code)]`. Prohibit `unwrap()` and `expect()` in production and benchmark code. The owner subsequently permitted `unwrap()` in tests, with any Clippy allowance scoped to test code; `expect()` remains prohibited. Use Clippy's `unwrap_used` and `expect_used` deny lints alongside formatting and compiler checks. Test functions can return Result and use assertions to describe expected behavior. Production control flow must handle invalid input, channel closure, poisoned locks, and I/O failure explicitly. Avoid unchecked indexing, lossy length conversions, and panic-based handling of expected failures.
 
 The type-driven approach follows Alexis King's “Parse, don't validate”. Boundary functions preserve established facts in their return types. A successful check followed by returning the original unrestricted representation loses that information. Private fields, fallible constructors, and exhaustive matching carry the invariant into subsequent operations. [Parse, don't validate](https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/)
 
@@ -93,7 +93,7 @@ Keep transformations such as command parsing, record encoding, quota calculation
 
 Represent fallible operations with Result and typed error enums, implement Display and std::error::Error, and propagate failures with context. Preserve the distinction between a definite rejection and an uncertain outcome through every layer. Types constrain legal transitions, while runtime I/O results and integration tests establish that effects happened. Quotas, available disk space, and filesystem state change over time and require coordinated runtime checks.
 
-Review gates include cargo fmt, cargo check, and cargo clippy across all targets with unsafe forbidden and unwrap/expect denied. Compile-fail tests check selected public construction and state-transition restrictions. Integration tests cover observable invariants and failure paths. Benchmark variants follow these safety rules as well. A speed advantage obtained by weakening safety or durability must be identified as a changed contract.
+Review gates include cargo fmt, cargo check, and cargo clippy across all targets with unsafe forbidden and unwrap/expect denied except the owner's test-only unwrap allowance. Compile-fail tests check selected public construction and state-transition restrictions. Integration tests cover observable invariants and failure paths. Benchmark variants follow these safety rules as well. A speed advantage obtained by weakening safety or durability must be identified as a changed contract.
 
 ## Admission, batching, and failure results
 
@@ -186,7 +186,7 @@ Use a common subprocess and loopback-client harness. Each alternative must exerc
 | Arc-shared values | Copying a value while holding the read lock | Sweep value sizes and slow readers. Measure lock hold time, bytes copied, allocation, and old-value retention. |
 | Bounded MPSC job channel | A bounded Mutex/Condvar queue | Hold the writer, fill each queue, and disconnect senders. Assert definite rejection and correct completion of accepted jobs. Measure queue overhead and throughput at increasing connection counts. |
 | Message count plus byte admission | Message count alone | Send maximum-sized values and incomplete uploads while storage is paused. Measure peak memory and rejection behavior. Verify rejected writes are absent after restart. |
-| Blocking connection threads | Async connection tasks with the same writer | Sweep idle connections, active connections, and slow clients. Record threads, CPU, RSS, latency, and rejection rate. An async comparison may use a separately approved experimental dependency such as Tokio. |
+| Blocking connection threads | Async connection tasks with the same writer | Sweep idle connections, active connections, and slow clients. Record threads, CPU, RSS, latency, and rejection rate. Tokio has been explicitly approved for this comparison and for the TCP connection layer. |
 | Opportunistic batching | Sync per SET and a short timed batching window | Light traffic, bursts, and sustained load. Measure syncs per write, throughput, and latency from scheduled arrival. Confirm the same durability guarantees. |
 | Ordered batch publication | Coalescing repeated keys within a batch | Repeated-key and distinct-key batches. Check histories and recovered final values. Compare map work, allocation, and lock hold time. |
 | Publish after sync | Publish before sync | Delay or fail sync and issue a concurrent GET. Demonstrate which values become observable and whether an observed value can disappear after a modeled crash. Record the semantic difference. |

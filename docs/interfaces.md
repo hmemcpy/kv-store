@@ -4,7 +4,7 @@ This contract lets independent implementation and test threads work against the 
 
 ## Server
 
-Package `kv-store`, library `kv_store`, executable `kv-server`. Baseline code lives in `crates/kv-store`. It uses only the Rust standard library. `fault-injection` is an opt-in Cargo feature; fault controls must be rejected without it.
+Package `kv-store`, library `kv_store`, executable `kv-server`. Baseline code lives in `crates/kv-store`. The initial blocking baseline uses the Rust standard library. The owner also approved Tokio in tests, benchmarks, and the TCP connection layer; an async connection layer must retain the same writer and guarantees. `fault-injection` is an opt-in Cargo feature; fault controls must be rejected without it.
 
 Start with `kv-server --data-dir DIR --bind 127.0.0.1:0 --tenant 1`. Print `LISTENING IP:PORT` to stdout only after recovery and durable initialization. Bind only loopback. Log diagnostics to stderr. Nonempty uninitialized directories must be refused. An empty directory is eligible for initialization; the ownership lock must not make the directory appear nonempty on its first initialization. Use the standard library's OS-backed file locking.
 
@@ -19,6 +19,8 @@ Optional `--metrics-file PATH` writes a JSON object on orderly shutdown. Include
 With `--features fault-injection`, `--control-dir DIR` enables filesystem controls. For each point, create `POINT.hit` when reached. If `POINT.pause` exists, wait until it is removed. If `POINT.fail` exists, return an injected I/O error; consume the fail file so failures are single-shot. If `POINT.crash` exists, terminate the process without orderly shutdown. Controls operate only in the dedicated test directory.
 
 Points: `before_append`, `after_append`, `before_sync`, `after_sync`, `before_publish`, `after_publish`, `rotation_before_manifest`, `manifest_after_rename`, `compaction_output_synced`, `compaction_before_manifest`, `compaction_after_manifest`, and `before_obsolete_delete`. A directory-sync failure at `manifest_after_rename` must retain every possibly referenced file and disable writes. `append_partial.fail` contains a decimal byte count: append that many bytes from the next encoded batch and then report an uncertain write failure. Add further precise points if needed, documenting their semantics and informing the validation owner.
+
+Fault-enabled admission observations append to `control-dir/events.log` as `SEQ EVENT CONNECTION REQUEST AMOUNT`. The sequence is monotonic across observations and restarts in that control directory. Connection IDs and per-connection request IDs start at 1. Events are `body_reserved` (after successful byte reservation, before consuming a bulk body; amount is its declared length), `queued_admission` (after successful SET submission; amount is encoded record bytes), and `admission_stopped 0 0 0` (no further connections or SETs can be admitted). Event I/O must not hold a map lock. Tests use these observations instead of timing guesses.
 
 These hooks test the running server. They do not establish power-loss durability. A separate persistence model must represent file contents and directory entries that did or did not reach stable storage.
 
