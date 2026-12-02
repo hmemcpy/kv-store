@@ -59,7 +59,7 @@ pub fn run(
 ) -> kv_validation::Result<()> {
     let data = dir.join("data");
     fs::create_dir_all(&data)?;
-    let server = Server::start(binary, &data, None, args)?;
+    let server = Server::start_with_timeout(binary, &data, None, args, config.startup_timeout)?;
     let key = load::key(config, b'h', 0);
     let mut first = Client::connect(server.address(), config.timeout)?;
     if get(wire, &mut first, &key)?.is_some() {
@@ -95,7 +95,7 @@ pub fn run(
     };
     drop(first);
     server.shutdown()?;
-    let restarted = Server::start(binary, &data, None, args)?;
+    let restarted = Server::start_with_timeout(binary, &data, None, args, config.startup_timeout)?;
     let recovered = get(
         wire,
         &mut Client::connect(restarted.address(), config.timeout)?,

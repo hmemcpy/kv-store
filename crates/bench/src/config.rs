@@ -25,6 +25,7 @@ kv-bench --output NEW_DIRECTORY --variant LABEL BINARY REVISION SYNC_POLICY [--v
   --slow-clients N         First N clients delay reply reads (default 1 for slow-readers, else 0)
   --slow-ms N              Delay per request on slow clients; default 100
   --timeout-ms N           Client socket timeout; default 3000
+  --startup-timeout-ms N   Server readiness wait on startup/restart; default 10000
   --profile LABEL          Build profile label; default unspecified
   --evidence FILE          Copy external correctness/restart evidence into the run record
   --no-server-metrics      Do not pass --metrics-file (for servers without that option)
@@ -125,6 +126,7 @@ pub struct Config {
     pub slow_clients: usize,
     pub slow: Duration,
     pub timeout: Duration,
+    pub startup_timeout: Duration,
     pub profile: String,
     pub evidence: Option<PathBuf>,
     pub server_metrics: bool,
@@ -203,6 +205,7 @@ impl Config {
             (None, None, None, None);
         let (mut rate, mut burst, mut slow_ms, mut timeout_ms, mut key_bytes) =
             (1000, 1, 100, 3000, 9);
+        let mut startup_timeout_ms = 10_000;
         let mut profile = "unspecified".to_owned();
         let (mut server_metrics, mut keep_data) = (true, false);
         while let Some(flag) = args.next() {
@@ -273,6 +276,7 @@ impl Config {
                 "--slow-clients" => slow_clients = Some(number(&mut args, &flag)?),
                 "--slow-ms" => slow_ms = number(&mut args, &flag)?,
                 "--timeout-ms" => timeout_ms = number(&mut args, &flag)?,
+                "--startup-timeout-ms" => startup_timeout_ms = number(&mut args, &flag)?,
                 _ => return Err(invalid(format!("unknown option {flag:?}"))),
             }
         }
@@ -296,6 +300,7 @@ impl Config {
             || slow_clients > clients
             || slow_ms > 60_000
             || !(1..=60_000).contains(&timeout_ms)
+            || startup_timeout_ms == 0
         {
             return Err(invalid(
                 "missing variant or numeric option outside supported bounds",
@@ -359,6 +364,7 @@ impl Config {
             slow_clients,
             slow: Duration::from_millis(slow_ms),
             timeout: Duration::from_millis(timeout_ms),
+            startup_timeout: Duration::from_millis(startup_timeout_ms),
             profile,
             evidence,
             server_metrics,

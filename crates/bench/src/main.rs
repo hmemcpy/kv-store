@@ -50,7 +50,8 @@ fn trial(
         measured_args.extend(["--metrics-file", metrics_path]);
     }
     let start = Instant::now();
-    let server = Server::start(&binary, &data, None, &measured_args)?;
+    let server =
+        Server::start_with_timeout(&binary, &data, None, &measured_args, config.startup_timeout)?;
     let startup = start.elapsed();
     let addresses = endpoints(config, &server)?;
     let mut checkpoints = Vec::with_capacity(addresses.len());
@@ -81,7 +82,8 @@ fn trial(
         .unwrap_or(report::UNAVAILABLE);
     let start = Instant::now();
     // Don't overwrite the first process's cumulative metrics on restart.
-    let restarted = Server::start(&binary, &data, None, &server_args)?;
+    let restarted =
+        Server::start_with_timeout(&binary, &data, None, &server_args, config.startup_timeout)?;
     let restart = start.elapsed();
     for ((address, _), (key, value)) in endpoints(config, &restarted)?.into_iter().zip(checkpoints)
     {

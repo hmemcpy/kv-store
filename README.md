@@ -2,7 +2,7 @@
 
 A small durable Rust key-value store with a separate read path, an append-only log, and online compaction. This is an implementation of the specification in [docs/design.md](docs/design.md).
 
-**The blocking and Tokio servers are implemented and pass the baseline checks. Comparative validation is still in progress.** Both TCP layers share the same parser, admission rules, writer, log, recovery, and compactor. The [comparison record](docs/comparison-matrix.md) keeps the remaining experiments explicit; passing the baseline suite does not complete that record.
+**The blocking and Tokio servers are implemented, with final orb validation and measured comparison results.** Both TCP layers share the parser, admission rules, writer, log, recovery, and compactor. The [comparison record](docs/comparison-matrix.md) covers all 28 decisions, including deliberately weaker alternatives and measurement limits. Read the interview Q&A, [expectations vs reality](docs/expectations-vs-reality.md), for what held up, what surprised us, and what remains uncertain.
 
 ## Contract
 
@@ -14,13 +14,15 @@ The dataset fits in RAM. Authentication, distribution, replication, and huge str
 
 ## Build and validate
 
-Install Rust 1.91.1 with rustfmt and Clippy, or run `bash .agents/setup` in a fresh Linux orb. Then run:
+GitHub hosts the repository only; there is no CI or GitHub Actions compute. Run tests at the end of implementation in an Amp orb. Install Rust 1.91.1 with rustfmt and Clippy, or run `bash .agents/setup` in a fresh Linux orb. For final validation, run:
 
 ```sh
 bash scripts/check.sh
 ```
 
 This runs compiler, formatting, lint, unit and compile-fail tests, all 20 subprocess scenarios against each TCP layer, the 28-row comparison correctness suite, rejection of fault controls in normal builds, and a small paired benchmark-driver check. The optional authenticated S13 alternative is deferred. The small benchmark run is a functionality check, not performance evidence. The comparison suite builds the genuine historical writer from commit `6ad7092`; use a full Git checkout, not a shallow clone.
+
+The final local run passed both 20-scenario suites and recorded 28 baseline passes, 15 passing alternative comparisons, 16 expected weaker-contract examples, and no unexpected failures. The new configurable readiness deadline also passed its short/long-deadline regression. [Saved log](docs/results/final-orb-validation/check.log), [comparison verdicts](docs/results/final-orb-validation/results.tsv), and [source checksums](docs/results/final-orb-validation/source-files.sha256) identify that run. Real-scale disk and memory studies validated enforcement, not optimal production defaults. Process kills and the persistence model do not certify physical power-loss behavior.
 
 Run either server with a new empty data directory:
 

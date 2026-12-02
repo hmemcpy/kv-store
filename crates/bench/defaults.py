@@ -40,9 +40,11 @@ AXES = {
     "segment": ("segment_bytes", {}, [cell("overwrite-64k", "compaction", 8, 8000, 0, value_bytes=65536)]),
     "reclaim": ("compaction_min_reclaim_bytes", {},
                 [cell("overwrite-128k", "compaction", 8, 12000, 0, value_bytes=131072)]),
+    # The rewrite needs a sealed prefix larger than twice the live output.
+    # Pace overwrites so the large rewrite can finish before server shutdown.
     "compaction-memory": ("compaction_memory_bytes", {"tenant_quota_bytes": 3 * GIB, "node_quota_bytes": 3 * GIB},
-                          [cell("live-just-over-1gib", "compaction", 8, 8000, 0, keys=9216,
-                                value_bytes=131072)]),
+                          [cell("live-just-over-1gib", "compaction", 8, 26000, 0, keys=9216,
+                                value_bytes=131072, write_percent=100, slow_clients=8, slow_ms=20)]),
     "tenant-quota": ("tenant_quota_bytes", {"node_quota_bytes": 2 * GIB},
                      [cell("distinct-256k", "distinct", 8, 4600, 0, value_bytes=262144),
                       cell("overwrite-control", "large-overwrites", 8, 1000, 16)]),
@@ -83,6 +85,8 @@ def commands(args, axis, evidence):
                    "--variant", "alternate", args.server, args.source, "sync-before-OK",
                    "--variant-arg", "baseline", flag(varied), "--variant-arg", "baseline", str(base),
                    "--variant-arg", "alternate", flag(varied), "--variant-arg", "alternate", str(value)]
+            if axis in LARGE:
+                cmd += ["--startup-timeout-ms", "240000"]
             for key, amount in common.items():
                 cmd += ["--server-arg", flag(key), "--server-arg", str(amount)]
             for key, amount in workload.items():
