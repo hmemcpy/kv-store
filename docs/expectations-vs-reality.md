@@ -1,5 +1,7 @@
 # KV store: expectations vs reality
 
+> This Q&A preserves the implementation and measurement findings before cleanup. Experimental sources and drivers remain at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9); they are no longer in the workspace. Current tests and the coverage lost with fault hooks are documented in [validation.md](validation.md). Historical timings are not fresh measurements of the cleaned code.
+
 ## Q: Did the design survive implementation?
 
 **A:** Mostly. The experiments support keeping one batching writer, independent reads, bounded memory, sync before publication and acknowledgement, checksummed logs, and online compaction. But they do not show that this design wins every workload. A mutex writer was faster with one client; checksumming was expensive for large records; Tokio mainly saved threads. We also found a missing recovery sync and a startup deadline that was too short for large logs. The original limits remain starting defaults, not proven optimal settings.

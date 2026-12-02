@@ -1,5 +1,7 @@
 # Full-request-path comparison record
 
+> Historical results, not a fresh validation of the cleaned code. Experimental sources and drivers remain at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Use each result's recorded revision to reproduce its measurements; current coverage is in [validation.md](validation.md).
+
 **The comparisons support retaining the baseline, with measured tradeoffs rather than a universal performance claim.** The coordinator's combined run recorded 28 baseline passes, 15 alternative passes, 16 expected examples of weaker guarantees, and no unexpected failures or missing required arms. S13's authenticated alternative is optional and deferred. A passing alternative means these fixtures held; it is not a proof of general equivalence. Exact production crossovers and unavailable allocation or physical-I/O measurements remain unknown.
 
 Run `bash scripts/check.sh` to repeat the Rust gates, both 20-scenario baseline suites, all comparison correctness checks, normal-build guards, and a benchmark-driver smoke test. It builds the genuine historical writer from commit `6ad7092`, so the checkout must contain that history. See [validation.md](validation.md) for selected rows and exact commands. The full workload and measurement requirements remain in [design.md](design.md#required-comparative-validation).

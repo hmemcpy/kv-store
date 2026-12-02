@@ -1,5 +1,7 @@
 # Storage comparison controls
 
+> Historical guide. These policies and experimental formats have been removed. Use the source at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9) for these commands; current binaries support only [v1](storage-format.md).
+
 `kv-experiment` exposes the following policies only when built with `experiments`. Use disposable data directories and a separate control directory per process. `kv-server` does not accept `--experiment` and continues to use baseline v1. The policies are separate experiments, not supported production switches or interchangeable formats.
 
 | Matrix row | `--experiment` | Segments written | Difference from the reference |

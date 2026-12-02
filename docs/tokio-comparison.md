@@ -1,5 +1,7 @@
 # Blocking TCP versus Tokio TCP
 
+> Historical comparison. Both TCP servers remain operational, but the benchmark drivers and fault hooks were retired. Their source is at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Reproduce measurements using their recorded revisions; see [validation.md](validation.md) for current checks.
+
 `kv-tokio-server` is an experimental network front end for the same storage engine as `kv-server`. It does not change the writer queue, durability rule, file format, recovery, or compaction. Each connection runs one command at a time. Tokio waits for socket readiness and for the writer's SET reply without dedicating an operating system thread to each connection. A dropped reply does not cancel an admitted write.
 
 Both front ends share CLI validation, RESP decoding and framing, byte reservations, admission events, and storage metrics. Tokio schedules bounded connection tasks on its default worker pool and keeps a separate stdin monitor. Shutdown closes admission through the engine, wakes tasks still reading, and lets admitted SETs finish before the writer joins. Both front ends use one deadline per request and one per reply, with no deadline on the writer's SET result. Fault-enabled runs can write synchronous event logs from request handlers; timed runs disable fault injection.

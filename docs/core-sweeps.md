@@ -1,5 +1,7 @@
 # Core KV performance sweeps
 
+> Historical measurements. Benchmark drivers and experimental modes were retired; their source remains at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Reproduce measurements using the revisions recorded below, not current binaries.
+
 Keep the baseline. The mutex writer with one hot-key client and sync-each at sparse arrivals showed narrow benefits that passed the repeatability rules. Those benefits did not extend to the busier workloads. Coalescing saved map work for hot keys but did not show a reliable throughput improvement.
 
 These are same-orb matched comparisons on [server `66cc0b3`](https://github.com/hmemcpy/kv-store/commit/66cc0b3d383eaf363d87e12bb8034ff2e39a841f), [driver `1490e47`](https://github.com/hmemcpy/kv-store/commit/1490e47bd7f8df64f04e28d936d595c4ee007c59) or its documented measurement-only copy, and published `compare.py plan`. The study used Rust 1.91.1, Linux x86-64, eight visible Xeon vCPUs, ext4 on a virtual device, and 100 Hz CPU ticks. No prior-host timing is part of a pair.

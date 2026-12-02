@@ -2,10 +2,9 @@
 members = [
     "crates/kv-store",
     "crates/client",
-    "crates/validation",
-    "crates/persistence-model",
-    "crates/bench",
     "crates/tokio-server",
+    "tests/validation",
+    "tests/persistence-model",
 ]
 resolver = "2"
 

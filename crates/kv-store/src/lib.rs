@@ -5,26 +5,21 @@
 //! cannot be forged or duplicated.
 
 #[cfg(doctest)]
+#[path = "../../../tests/kv-store/doctests.rs"]
 mod tests;
 
 mod disk;
 mod engine;
-mod experiment;
 mod format;
 mod map;
-mod queue;
 mod resp;
 mod server;
 mod support;
 mod writer;
 
 pub use engine::{Engine, ReadLease, Store};
-pub use resp::{DecodeError, Decoder, Reply, RequestId};
-#[cfg(feature = "transport-experiments")]
-pub use resp::{RawCommand, RawDecoder};
+pub use resp::{DecodeError, Decoder, Reply};
 pub use server::run;
-#[cfg(feature = "experiments")]
-pub use server::run_experiment;
 use std::{fmt, sync::Arc};
 pub use support::{Config, Reservation, WireLimits};
 

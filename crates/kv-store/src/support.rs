@@ -1,6 +1,6 @@
 use crate::{
-    MAX_KEY, MAX_VALUE, Rejection, TenantId, disk::StoragePolicy, experiment::Experiment,
-    format::SEGMENT_HEADER,
+    MAX_KEY, MAX_VALUE, Rejection, TenantId,
+    format::{RECORD_OVERHEAD, SEGMENT_HEADER},
 };
 use std::{
     io,
@@ -15,11 +15,6 @@ use std::{
 
 #[derive(Clone)]
 pub struct Config {
-    pub(crate) experiment: Experiment,
-    pub(crate) listeners: Vec<(TenantId, SocketAddr)>,
-    pub(crate) batch_window: Duration,
-    pub(crate) background_sync: Duration,
-    pub(crate) late_percent: u64,
     pub(crate) data_dir: PathBuf,
     pub(crate) bind: SocketAddr,
     pub(crate) tenant: TenantId,
@@ -39,7 +34,6 @@ pub struct Config {
     pub(crate) compaction_memory: usize,
     pub(crate) reclaim: u64,
     pub(crate) timeout: Duration,
-    pub(crate) control: Option<PathBuf>,
     pub(crate) metrics: Option<PathBuf>,
 }
 
@@ -49,20 +43,6 @@ fn bad_arg(message: impl Into<String>) -> io::Error {
 
 impl Config {
     pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<Self> {
-        Self::parse_args(args, false)
-    }
-
-    #[cfg(feature = "experiments")]
-    pub(crate) fn parse_experiment(
-        args: impl IntoIterator<Item = std::ffi::OsString>,
-    ) -> io::Result<Self> {
-        Self::parse_args(args, true)
-    }
-
-    fn parse_args(
-        args: impl IntoIterator<Item = std::ffi::OsString>,
-        experimental: bool,
-    ) -> io::Result<Self> {
         let mut args = args.into_iter();
         let mut found = std::collections::HashMap::new();
         while let Some(arg) = args.next() {
@@ -98,66 +78,9 @@ impl Config {
             .remove("--data-dir")
             .map(PathBuf::from)
             .ok_or_else(|| bad_arg("--data-dir is required"))?;
-        let control = found.remove("--control-dir").map(PathBuf::from);
         let metrics = found.remove("--metrics-file").map(PathBuf::from);
-        let (experiment, listeners) = if experimental {
-            let name = found
-                .remove("--experiment")
-                .ok_or_else(|| bad_arg("--experiment NAME is required"))?;
-            let experiment = name
-                .to_str()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| bad_arg("unknown experiment"))?;
-            let listeners = match found.remove("--tenant-listeners") {
-                Some(raw) => raw
-                    .to_str()
-                    .ok_or_else(|| bad_arg("invalid tenant listeners"))?
-                    .split(',')
-                    .map(|entry| {
-                        let (id, addr) = entry
-                            .split_once('=')
-                            .ok_or_else(|| bad_arg("use ID=IP:PORT for each listener"))?;
-                        let addr: SocketAddr = addr
-                            .parse()
-                            .map_err(|_| bad_arg("invalid tenant listener address"))?;
-                        if !addr.ip().is_loopback() {
-                            return Err(bad_arg("tenant listeners must be loopback"));
-                        }
-                        Ok((
-                            TenantId(
-                                id.parse()
-                                    .map_err(|_| bad_arg("invalid tenant listener ID"))?,
-                            ),
-                            addr,
-                        ))
-                    })
-                    .collect::<io::Result<Vec<_>>>()?,
-                None => Vec::new(),
-            };
-            (experiment, listeners)
-        } else {
-            (Experiment::Baseline, Vec::new())
-        };
         let config = Self {
-            experiment,
-            listeners,
-            batch_window: Duration::from_micros(if experiment == Experiment::TimedBatch {
-                opt!("--batch-window-us", 2000)
-            } else {
-                0
-            }),
-            background_sync: Duration::from_millis(if experiment == Experiment::BackgroundSync {
-                opt!("--background-sync-ms", 20)
-            } else {
-                0
-            }),
-            late_percent: if experiment == Experiment::LateCompaction {
-                opt!("--late-compaction-percent", 90)
-            } else {
-                0
-            },
             data_dir,
-            control,
             metrics,
             bind: opt!("--bind", SocketAddr::from(([127, 0, 0, 1], 0))),
             tenant: TenantId(opt!("--tenant", 1)),
@@ -181,29 +104,8 @@ impl Config {
         if let Some(name) = found.keys().next() {
             return Err(bad_arg(format!("unknown option: {name}")));
         }
-        if (experiment == Experiment::TimedBatch
-            && (config.batch_window.is_zero() || config.batch_window > Duration::from_secs(1)))
-            || (experiment == Experiment::BackgroundSync
-                && (config.background_sync.is_zero()
-                    || config.background_sync > Duration::from_secs(60)))
-            || (experiment == Experiment::LateCompaction
-                && !(1..=100).contains(&config.late_percent))
-        {
-            return Err(bad_arg("invalid experiment timing or compaction threshold"));
-        }
-        let mut tenants = std::collections::HashSet::from([config.tenant]);
-        if config
-            .listeners
-            .iter()
-            .any(|(tenant, _)| !tenants.insert(*tenant))
-        {
-            return Err(bad_arg("each listener needs a distinct tenant ID"));
-        }
         if !config.bind.ip().is_loopback() {
             return Err(bad_arg("--bind must use a loopback IP"));
-        }
-        if !cfg!(feature = "fault-injection") && config.control.is_some() {
-            return Err(bad_arg("--control-dir requires fault-injection"));
         }
         if config.key > MAX_KEY || config.value > MAX_VALUE {
             return Err(bad_arg("admission limits exceed format limits"));
@@ -225,31 +127,16 @@ impl Config {
             return Err(bad_arg("segment and disk limits must fit a segment header"));
         }
         if config.batch
-            < config.storage_policy().record_format().overhead()
+            < RECORD_OVERHEAD
                 + (config.key + config.value)
                     .min(config.request.saturating_sub(25))
-                    .min(if experiment == Experiment::CountOnly {
-                        usize::MAX
-                    } else {
-                        usize::try_from(config.inflight.saturating_sub(3)).unwrap_or(usize::MAX)
-                    })
+                    .min(usize::try_from(config.inflight.saturating_sub(3)).unwrap_or(usize::MAX))
         {
             return Err(bad_arg(
                 "--batch-bytes must fit one maximum legal SET record",
             ));
         }
         Ok(config)
-    }
-
-    pub(crate) fn storage_policy(&self) -> StoragePolicy {
-        #[cfg(feature = "experiments")]
-        {
-            StoragePolicy::from_experiment(self.experiment)
-        }
-        #[cfg(not(feature = "experiments"))]
-        {
-            StoragePolicy::default()
-        }
     }
 
     pub fn bind_addr(&self) -> SocketAddr {
@@ -329,35 +216,15 @@ metrics!(
     compaction_bytes,
     compaction_ns,
     compaction_attempts,
-    compaction_no_space,
     sets_during_compaction,
-    mutex_writer_submissions,
-    mutex_writer_contentions,
-    mutex_writer_lock_wait_ns,
-    command_loop_get_count,
-    command_loop_get_wait_ns,
     get_lock_hold_ns,
     map_write_lock_wait_ns,
     map_write_lock_hold_ns,
     map_assignments,
     hash_capacity_growth_count,
     hash_capacity_added_slots,
-    get_copied_bytes,
     read_retained_bytes,
     peak_read_retained_bytes,
-    snapshot_build_count,
-    snapshot_build_ns,
-    snapshot_index_entries_copied,
-    snapshot_live_generations,
-    snapshot_peak_generations,
-    snapshot_live_logical_bytes,
-    snapshot_peak_logical_bytes,
-    condvar_queue_peak_items,
-    condvar_queue_notifications,
-    early_ack_records,
-    peak_unsynced_ack_records,
-    peak_unsynced_ack_bytes,
-    max_ack_to_sync_ns
 );
 
 impl Metrics {
@@ -444,201 +311,4 @@ impl Drop for Reservation {
                 .fetch_sub(self.bytes, Relaxed);
         }
     }
-}
-
-pub(crate) struct Faults {
-    #[cfg(feature = "fault-injection")]
-    control: Option<Control>,
-}
-
-#[cfg(feature = "fault-injection")]
-struct Control {
-    dir: PathBuf,
-    events: std::sync::Mutex<(std::fs::File, u64)>,
-}
-
-impl Faults {
-    pub(crate) fn open(dir: Option<&Path>, data: &Path) -> io::Result<Self> {
-        #[cfg(feature = "fault-injection")]
-        {
-            use std::{
-                fs::{self, File, OpenOptions},
-                io::{BufRead, BufReader},
-            };
-            let control = if let Some(dir) = dir {
-                // Check before creating any controls inside the data directory.
-                let dir = match fs::canonicalize(dir) {
-                    Ok(dir) => dir,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        let parent = fs::canonicalize(
-                            dir.parent()
-                                .filter(|p| !p.as_os_str().is_empty())
-                                .unwrap_or(Path::new(".")),
-                        )?;
-                        let name = dir
-                            .file_name()
-                            .ok_or_else(|| bad_arg("invalid control directory"))?;
-                        let path = parent.join(name);
-                        if path.starts_with(data) || data.starts_with(&path) {
-                            return Err(bad_arg(
-                                "control directory must be separate from data directory",
-                            ));
-                        }
-                        fs::create_dir(&path)?;
-                        path
-                    }
-                    Err(e) => return Err(e),
-                };
-                if dir.starts_with(data) || data.starts_with(&dir) {
-                    return Err(bad_arg(
-                        "control directory must be separate from data directory",
-                    ));
-                }
-                let path = dir.join("events.log");
-                let mut sequence = 0;
-                match File::open(&path) {
-                    Ok(file) => {
-                        for line in BufReader::new(file).lines() {
-                            if let Some(n) = line?
-                                .split_ascii_whitespace()
-                                .next()
-                                .and_then(|s| s.parse::<u64>().ok())
-                            {
-                                sequence = sequence.max(n);
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-                let file = OpenOptions::new().create(true).append(true).open(path)?;
-                Some(Control {
-                    dir,
-                    events: std::sync::Mutex::new((file, sequence)),
-                })
-            } else {
-                None
-            };
-            Ok(Self { control })
-        }
-        #[cfg(not(feature = "fault-injection"))]
-        {
-            let _ = data;
-            if dir.is_some() {
-                return Err(bad_arg("fault controls not compiled"));
-            }
-            Ok(Self {})
-        }
-    }
-
-    pub(crate) fn event(&self, event: &str, connection: u64, request: u64, amount: usize) {
-        #[cfg(feature = "fault-injection")]
-        if let Some(control) = &self.control {
-            use std::io::Write;
-            let result = (|| -> io::Result<()> {
-                let mut events = control
-                    .events
-                    .lock()
-                    .map_err(|_| io::Error::other("fault event logger poisoned"))?;
-                let sequence = events
-                    .1
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("event sequence exhausted"))?;
-                let line = format!("{sequence} {event} {connection} {request} {amount}\n");
-                events.0.write_all(line.as_bytes())?;
-                events.1 = sequence;
-                Ok(())
-            })();
-            if let Err(e) = result {
-                eprintln!("fault event {event}: {e}");
-            }
-        }
-        #[cfg(not(feature = "fault-injection"))]
-        let _ = (event, connection, request, amount);
-    }
-
-    pub(crate) fn point(&self, point: &str) -> io::Result<()> {
-        #[cfg(feature = "fault-injection")]
-        if let Some(control) = &self.control {
-            use std::{fs, thread};
-            let path = |suffix| control.dir.join(format!("{point}.{suffix}"));
-            let pause = path("pause");
-            let opened = match fs::File::open(&pause) {
-                Ok(file) => Some(file),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            };
-            fs::write(path("hit"), b"\n")?;
-            if let Some(opened) = opened {
-                let original = opened.metadata()?;
-                // Keep the unlinked inode open so rearming the point cannot
-                // reuse its identity before this call notices the removal.
-                loop {
-                    match fs::metadata(&pause) {
-                        Ok(current) if same_pause(&original, &current) => {
-                            thread::sleep(Duration::from_millis(5))
-                        }
-                        Ok(_) => break,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            if path("crash").try_exists()? {
-                std::process::exit(86);
-            }
-            match fs::remove_file(path("fail")) {
-                Ok(()) => return Err(io::Error::other(format!("injected {point} failure"))),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        let _ = point;
-        Ok(())
-    }
-
-    pub(crate) fn partial(&self) -> io::Result<Option<(usize, io::ErrorKind)>> {
-        #[cfg(feature = "fault-injection")]
-        {
-            if let Some(count) = self.byte_fault("append_partial.enospc")? {
-                return Ok(Some((count, io::ErrorKind::StorageFull)));
-            }
-            if let Some(count) = self.byte_fault("append_partial.fail")? {
-                return Ok(Some((count, io::ErrorKind::Other)));
-            }
-        }
-        Ok(None)
-    }
-
-    #[cfg(feature = "fault-injection")]
-    pub(crate) fn byte_fault(&self, name: &str) -> io::Result<Option<usize>> {
-        if let Some(control) = &self.control {
-            use std::fs;
-            let path = control.dir.join(name);
-            match fs::read_to_string(&path) {
-                Ok(text) => {
-                    fs::remove_file(path)?;
-                    let count = text
-                        .trim()
-                        .parse()
-                        .map_err(|_| bad_arg(format!("bad {name} byte count")))?;
-                    return Ok(Some(count));
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(None)
-    }
-}
-
-#[cfg(all(feature = "fault-injection", unix))]
-fn same_pause(original: &std::fs::Metadata, current: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    original.dev() == current.dev() && original.ino() == current.ino()
-}
-
-#[cfg(all(feature = "fault-injection", not(unix)))]
-fn same_pause(original: &std::fs::Metadata, current: &std::fs::Metadata) -> bool {
-    original.created().ok() == current.created().ok()
 }

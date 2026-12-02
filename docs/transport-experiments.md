@@ -1,5 +1,7 @@
 # Network and request boundary experiments
 
+> Historical guide. This experimental binary and its modes have been removed. Use the source at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9) for these commands; current server checks are in [validation.md](validation.md).
+
 `kv-tokio-experiment` is an opt-in server for A15, S10, S11 and S12. Its modes run on the same listener, request limits, writer, tenant, fault hooks and storage files. The supported `kv-tokio-server` does not accept experiment flags. The control and alternatives below run in the same experimental executable so that benchmark pairs do not compare two different connection frameworks.
 
 ```sh

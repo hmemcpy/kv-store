@@ -1,5 +1,7 @@
 # Instrumentation overhead control
 
+> Historical measurements. Benchmark drivers were retired and remain at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Use the exact revisions and patch below for reproduction; these numbers do not measure the cleaned code.
+
 **Removing observation counters and timers produced no repeatable speedup in these four closed-loop workloads.** Keep the current instrumentation for attribution. This result does not show zero overhead, bound its worst case, or predict deployment performance.
 
 Both blocking servers used `66cc0b3d383eaf363d87e12bb8034ff2e39a841f`; the driver used `1490e47bd7f8df64f04e28d936d595c4ee007c59`. The isolated control patch removes observation atomics, high-water marks and measurement clocks. It preserves real in-flight byte accounting, quotas, deadlines, queues, locks, reference counts and storage syncs. Both timed binaries omit the metrics-file option, so this measures removal of recording work rather than just JSON output. The control is not a supported server mode.

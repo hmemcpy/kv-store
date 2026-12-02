@@ -13,6 +13,14 @@ workspace = true
 name = "kv-cli"
 path = "src/main.rs"
 
+[[test]]
+name = "client"
+path = "../../tests/client/client.rs"
+
+[[test]]
+name = "cli"
+path = "../../tests/client/cli.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

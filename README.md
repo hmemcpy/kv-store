@@ -2,7 +2,9 @@
 
 A small durable Rust key-value store with a separate read path, an append-only log, and online compaction. This is an implementation of the specification in [docs/design.md](docs/design.md).
 
-**The blocking and Tokio servers are implemented, with final orb validation and measured comparison results.** Both TCP layers share the parser, admission rules, writer, log, recovery, and compactor. The [comparison record](docs/comparison-matrix.md) covers all 28 decisions, including deliberately weaker alternatives and measurement limits. Read the interview Q&A, [expectations vs reality](docs/expectations-vs-reality.md), for what held up, what surprised us, and what remains uncertain.
+The blocking and Tokio servers share the parser, admission rules, writer, log, recovery, and compactor. Only operational code lives in `crates/`: the storage engine/blocking server, Tokio server, and client/console. Maintained tests, the subprocess validator, and the independent persistence model live in root `tests/`.
+
+Experimental policies, fault hooks, and benchmark drivers have been removed. Their source remains in Git at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). The [comparison record](docs/comparison-matrix.md) and interview Q&A, [expectations vs reality](docs/expectations-vs-reality.md), preserve the earlier findings and measurement limits; they are not fresh evidence for the cleaned code.
 
 ## Contract
 
@@ -20,9 +22,7 @@ GitHub hosts the repository only; there is no CI or GitHub Actions compute. Run 
 bash scripts/check.sh
 ```
 
-This runs compiler, formatting, lint, unit and compile-fail tests, all 20 subprocess scenarios against each TCP layer, the 28-row comparison correctness suite, rejection of fault controls in normal builds, and a small paired benchmark-driver check. The optional authenticated S13 alternative is deferred. The small benchmark run is a functionality check, not performance evidence. The comparison suite builds the genuine historical writer from commit `6ad7092`; use a full Git checkout, not a shallow clone.
-
-The final local run passed both 20-scenario suites and recorded 28 baseline passes, 15 passing alternative comparisons, 16 expected weaker-contract examples, and no unexpected failures. The new configurable readiness deadline also passed its short/long-deadline regression. [Saved log](docs/results/final-orb-validation/check.log), [comparison verdicts](docs/results/final-orb-validation/results.tsv), and [source checksums](docs/results/final-orb-validation/source-files.sha256) identify that run. Real-scale disk and memory studies validated enforcement, not optimal production defaults. Process kills and the persistence model do not certify physical power-loss behavior.
+This runs compiler, formatting, lint, unit/integration and compile-fail tests, 19 subprocess scenarios against each ordinary server, and rejection of removed experiment/fault-control flags. No experimental binary or historical checkout is required. See [validation coverage and limits](docs/validation.md): real process and filesystem failures replace some, but not all, precise fault-hook checks. Process kills and the persistence model do not certify physical power-loss behavior.
 
 Run either server with a new empty data directory:
 
@@ -32,11 +32,11 @@ cargo run --release -p kv-store --bin kv-server -- --data-dir ./data --bind 127.
 cargo run --release -p kv-tokio-server --bin kv-tokio-server -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1
 ```
 
-Run only one owner of a data directory. Type `shutdown` on the server's stdin for orderly draining. The server prints its bound address after durable initialization and recovery. See [storage format and options](docs/storage-format.md), [subprocess validation](docs/validation.md), and [benchmark method](docs/benchmarks.md).
+Run only one owner of a data directory. Type `shutdown` on the server's stdin for orderly draining. The server prints its bound address after durable initialization and recovery. See [storage format and options](docs/storage-format.md) and [subprocess validation](docs/validation.md).
 
 ## Client and console
 
-The standalone `kv-client` crate provides a blocking, binary-safe Rust client. Its console uses clap for options and anyhow for error context. Both server implementations use the same protocol; validation and benchmarks reuse this client. See [the client API and console guide](crates/client/README.md) for reply types, timeouts, error handling and byte escapes.
+The standalone `kv-client` crate provides a blocking, binary-safe Rust client. Its console uses clap for options and anyhow for error context. Both server implementations use the same protocol; validation reuses this client. See [the client API and console guide](crates/client/README.md) for reply types, timeouts, error handling and byte escapes.
 
 For time to type commands, start the server with `--io-timeout-ms 60000`; its default idle/request deadline is five seconds. With a server running, start the console in another terminal:
 
@@ -56,4 +56,4 @@ kv> QUIT
 
 Commands can also come from piped stdin. `QUIT` and EOF close the client, not the server. The client never retries a write automatically; a lost acknowledgement may mean the write committed.
 
-The common process interface and opt-in fault controls are documented in [docs/interfaces.md](docs/interfaces.md). Fault controls must never be enabled in the normal server binary. Killing a process leaves the OS cache intact, so power-loss claims require the separate persistence model or a crash-capable storage environment.
+The common process interface is documented in [docs/interfaces.md](docs/interfaces.md). Neither server has fault controls or experimental modes. Killing a process leaves the OS cache intact; the separate persistence model checks possible stable-storage outcomes, not the behavior of a physical device.

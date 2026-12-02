@@ -4,7 +4,7 @@ mod admission;
 mod durability;
 mod storage;
 
-use kv_validation::{Client, Command, Controls, Reply, Result, Server, TestDir};
+use kv_validation::{Client, Command, Reply, Result, Server, TestDir};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,26 +17,24 @@ const SCENARIOS: &[Scenario] = &[
     ("connection-limit", admission::connection_limit),
     ("slow-reader", storage::slow_reader),
     ("inflight-limit", admission::inflight_limit),
-    ("queue-and-quota-order", admission::queue_and_quota),
+    ("quota-order", admission::quota_order),
     ("disk-budget", admission::disk_budget),
-    ("batch-boundary", storage::batch_boundary),
     ("visibility-and-session-order", durability::visibility),
     ("lost-replies", durability::lost_replies),
     ("ownership", durability::ownership),
-    ("crash-boundaries", durability::crash_boundaries),
+    ("process-crash", durability::process_crash),
     ("io-failures", durability::io_failures),
     ("graceful-shutdown", durability::graceful_shutdown),
     ("corruption-and-truncation", storage::corruption),
     ("historical-format-and-lowered-limits", storage::historical),
-    ("rotation-boundaries", storage::rotation),
-    ("compaction-boundaries", storage::compaction),
+    ("rotation", storage::rotation),
+    ("compaction", storage::compaction),
     ("compaction-memory-budget", storage::compaction_memory),
 ];
 
 struct Fixture<'a> {
     binary: &'a Path,
     data: PathBuf,
-    controls: Controls,
     _root: TestDir,
 }
 
@@ -45,27 +43,19 @@ impl<'a> Fixture<'a> {
         let root = TestDir::new(label)?;
         let data = root.path().join("data");
         std::fs::create_dir(&data)?;
-        let controls = Controls::new(root.path().join("controls"))?;
         Ok(Self {
             binary,
             data,
-            controls,
             _root: root,
         })
     }
 
     fn start(&self, args: &[&str]) -> Result<Server> {
-        Server::start(self.binary, &self.data, Some(self.controls.path()), args)
+        Server::start(self.binary, &self.data, args)
     }
 
     fn refuse(&self, args: &[&str]) -> Result<()> {
-        Server::expect_refusal(self.binary, &self.data, Some(self.controls.path()), args)
-    }
-
-    fn point(&self, point: &str, action: &str) -> Result<()> {
-        self.controls.clear(point, "hit")?;
-        self.controls.arm(point, action, b"")?;
-        Ok(())
+        Server::expect_refusal(self.binary, &self.data, args)
     }
 }
 

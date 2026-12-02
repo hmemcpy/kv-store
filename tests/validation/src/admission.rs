@@ -11,27 +11,12 @@ pub fn protocol(binary: &Path) -> Result<()> {
     let key = b"\0\xff\r\n";
     let bytes = b"\xff\0a\r\nb\n\r";
     equal("missing empty key", client.get(b"")?, Reply::Bulk(None))?;
-    // Use hand-written wire data and wait for a reservation at each argument:
-    // at least one delimiter really spans parser reads, not just writes into TCP.
+    // Send incomplete delimiters and verify that no premature reply arrives.
     client.send(b"*3\r")?;
     super::durability::quiet(&mut client)?;
     client.send(b"\n$3\r\nsEt\r\n$4\r")?;
-    let header = f
-        .controls
-        .wait_event(0, "body_reserved", |e| e.amount == 3 && e.request == 2)?;
-    equal(
-        "split header not consumed",
-        f.controls
-            .events()?
-            .iter()
-            .any(|e| e.request == 2 && e.amount == 4),
-        false,
-    )?;
+    super::durability::quiet(&mut client)?;
     client.send(b"\n")?;
-    f.controls
-        .wait_event(header.sequence, "body_reserved", |e| {
-            e.amount == 4 && e.request == 2
-        })?;
     client.send(key)?;
     client.send(b"\r")?;
     super::durability::quiet(&mut client)?;
@@ -188,6 +173,9 @@ pub fn configuration(binary: &Path) -> Result<()> {
         ["--tenant", "not-a-number"],
         ["--segment-bytes", "184467440737095516160"],
         ["--not-a-server-option", "1"],
+        ["--experiment", "baseline"],
+        ["--control-dir", "unused-controls"],
+        ["--tenant-listeners", "2=127.0.0.1:0"],
     ] {
         f.refuse(&args).map_err(|e| format!("{args:?}: {e}"))?;
     }
@@ -230,12 +218,10 @@ pub fn inflight_limit(binary: &Path) -> Result<()> {
     let server = f.start(&["--inflight-bytes", "64"])?;
     let mut first = server.connect()?;
     let mut second = server.connect()?;
-    first.send(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$60\r\n")?;
-    f.controls
-        .wait_event(0, "body_reserved", |e| e.amount == 60)?;
-    second.send(b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$8\r\n")?;
+    second.send(b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$61\r\n")?;
     error("BUSY before a body is sent", second.read_reply()?, "BUSY")?;
     closed(&mut second)?;
+    first.send(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$60\r\n")?;
     first.send(&[vec![b'x'; 60], b"\r\n".to_vec()].concat())?;
     equal("admitted partial upload", first.read_reply()?, Reply::Ok)?;
     equal(
@@ -253,51 +239,24 @@ pub fn inflight_limit(binary: &Path) -> Result<()> {
     server.shutdown()
 }
 
-pub fn queue_and_quota(binary: &Path) -> Result<()> {
+pub fn quota_order(binary: &Path) -> Result<()> {
     for quota in ["--tenant-quota-bytes", "--node-quota-bytes"] {
         let f = Fixture::new(binary, quota)?;
         let server = f.start(&[quota, "7", "--queue-capacity", "3"])?;
         let mut head = server.connect()?;
         equal("seed quota", head.set(b"s", b"1234")?, Reply::Ok)?; // 5 bytes
-        let mut first = server.connect()?;
-        let mut shrink = server.connect()?;
-        let mut after = server.connect()?;
-        let mut excess = server.connect()?;
-        f.point("before_sync", "pause")?;
-        head.send(&set(b"h", b"").encode())?; // quota 6 after release
-        f.controls.wait_hit("before_sync")?;
-        let mut seq = f
-            .controls
-            .wait_event(0, "queued_admission", |e| e.request == 2)?
-            .sequence;
-        // First growth (2) fails against 6, shrink releases 4, then identical
-        // growth succeeds against 2. Keep a fourth writer out of the full queue.
-        for (client, command) in [
-            (&mut first, set(b"f", b"1")),
-            (&mut shrink, set(b"s", b"")),
-            (&mut after, set(b"a", b"1")),
-        ] {
-            client.send(&command.encode())?;
-            seq = f
-                .controls
-                .wait_event(seq, "queued_admission", |_| true)?
-                .sequence;
-        }
-        error("full write queue", excess.set(b"z", b"")?, "BUSY")?;
-        equal(
-            "GET is not queued behind writes",
-            excess.get(b"s")?,
-            bulk(b"1234"),
+        equal("fill to six bytes", head.set(b"h", b"")?, Reply::Ok)?;
+        head.send(
+            &[
+                set(b"f", b"1").encode(),
+                set(b"s", b"").encode(),
+                set(b"a", b"1").encode(),
+            ]
+            .concat(),
         )?;
-        f.controls.clear("before_sync", "pause")?;
-        equal("held writer completes", head.read_reply()?, Reply::Ok)?;
-        error(
-            "growth before shrink",
-            first.read_reply()?,
-            "QUOTA_EXCEEDED",
-        )?;
-        equal("shrink succeeds", shrink.read_reply()?, Reply::Ok)?;
-        equal("growth after shrink", after.read_reply()?, Reply::Ok)?;
+        error("growth before shrink", head.read_reply()?, "QUOTA_EXCEEDED")?;
+        equal("shrink succeeds", head.read_reply()?, Reply::Ok)?;
+        equal("growth after shrink", head.read_reply()?, Reply::Ok)?;
         server.shutdown()?;
         let server = f.start(&[quota, "7"])?;
         let mut check = server.connect()?;
@@ -306,9 +265,8 @@ pub fn queue_and_quota(binary: &Path) -> Result<()> {
             (b"s", bulk(b"")),
             (b"a", bulk(b"1")),
             (b"f", Reply::Bulk(None)),
-            (b"z", Reply::Bulk(None)),
         ] {
-            equal("quota/queue outcome after restart", check.get(key)?, value)?;
+            equal("quota outcome after restart", check.get(key)?, value)?;
         }
         server.shutdown()?;
     }

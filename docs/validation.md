@@ -1,53 +1,41 @@
 # Subprocess validation
 
-Build a server with fault controls and run the independent harness against its binary. The harness starts a new server process per case, uses real TCP loopback, and gives each case fresh storage and a separate control directory. Without `--scenario`, it runs every case and reports each failure before exiting nonzero. `--list` shows valid names.
+The harness in `tests/validation` starts ordinary server processes, uses real TCP loopback, and gives each case fresh storage. Without `--scenario`, it runs every case and reports each failure before exiting nonzero. `--list` shows valid names. Run the complete final gate in an orb with `bash scripts/check.sh`; no GitHub Actions or other CI is used.
 
 ```sh
-cargo build --release -p kv-store --features fault-injection --bin kv-server
-cargo build --release -p kv-validation --bin kv-validate
-target/release/kv-validate --server target/release/kv-server
-target/release/kv-validate --server target/release/kv-server --scenario batch-boundary
+cargo build --locked -p kv-store -p kv-tokio-server -p kv-validation --bins
+target/debug/kv-validate --server target/debug/kv-server
+target/debug/kv-validate --server target/debug/kv-tokio-server
+target/debug/kv-validate --server target/debug/kv-server --scenario io-failures
 ```
+
+## Current checks
 
 | Scenario | Pass condition |
 | --- | --- |
-| `protocol` | Binary, empty, missing, split CRLF, mixed-case commands, and pipelined replies are distinct. Semantic errors preserve the session; malformed framing closes it. Recovery preserves the binary data. |
-| `request-limits`, `configuration` | Each request limit rejects an isolated oversize case. Invalid configurations refuse startup, including a non-loopback bind and a batch cap that could not fit a legal record. |
-| `connection-limit`, `slow-reader`, `inflight-limit` | Excess connections close, expired uploads release slots, a slow reader cannot block an overwrite, and the byte budget rejects before reading an unaffordable body. |
-| `queue-and-quota-order`, `disk-budget` | A full queue fails immediately; tenant and node quotas each apply ordered growth/shrink/growth decisions; encoded overwrites exhaust disk budget without changing the last committed value. |
-| `batch-boundary` | Two queued writes fit one exact-size batch, and a third carries over in order. A partial append replays only the complete prefix. |
-| `visibility-and-session-order`, `lost-replies` | Independent GET stays live while sync is paused and sees the old value. The originating session gets its SET reply and then reads the new value. Disconnect after acceptance does not cancel the write; retry after a lost reply overwrites an intervening value. |
-| `ownership`, `graceful-shutdown` | A second process loses the directory lock; dead ownership releases it. Foreign nonempty and LOCK-only directories fail closed. Shutdown stops admission, drains accepted writes, and does not replay an incomplete upload. |
-| `crash-boundaries`, `io-failures` | Kill before/after append, sync, or publish; inject append/sync/publication errors and partial append. Check live and recovered values, definite versus uncertain outcomes, and repeated startup. |
-| `corruption-and-truncation`, `historical-format-and-lowered-limits` | Independently encoded version-1 fixtures catch bad headers, lengths, checksums, sealed truncation, missing files, and unsupported versions. An incomplete active tail repairs before serving. Existing bytes and tenants survive smaller current limits; unlisted files are not replayed. Version 1 is the only published format, so there is no separate older decoder to exercise yet. |
-| `rotation-boundaries`, `compaction-boundaries`, `compaction-memory-budget` | Rotate and compact across crash points and manifest directory-sync failure. Potentially referenced files remain available, an acknowledged active overwrite beats either sealed prefix, and low compaction memory defers work. |
+| `protocol` | Binary, empty, missing, split CRLF, mixed-case commands, and pipelined replies are distinct. Semantic errors preserve the session; malformed framing closes it. Recovery preserves binary data. |
+| `request-limits`, `configuration` | Each request limit rejects an isolated oversize case. Invalid configurations refuse startup, including non-loopback bind and an undersized batch cap. |
+| `connection-limit`, `slow-reader`, `inflight-limit` | Excess connections close, expired uploads release slots, a slow reader cannot block an overwrite, and a 64-byte budget accepts its exact boundary but rejects one byte over before body upload. |
+| `quota-order`, `disk-budget` | Tenant and node quotas apply ordered growth/shrink/growth decisions; encoded overwrites exhaust disk budget without changing the last committed value. |
+| `visibility-and-session-order`, `lost-replies` | A pipelined SET/GET replies in order and reads the new value. A later peer GET agrees. Discarding an unread reply does not undo the write; retry overwrites an intervening value. |
+| `ownership`, `graceful-shutdown` | A second process loses the directory lock; dead ownership releases it. Foreign nonempty and LOCK-only directories fail closed. Shutdown preserves completed writes and does not replay an incomplete upload. |
+| `process-crash` | An acknowledged seed survives SIGKILL. An unacknowledged SET is either absent or complete; repeated restart preserves that result and later writes. |
+| `io-failures` | A Unix/Bash file-size limit causes a real partial append followed by EFBIG. The reply is uncertain, the live value stays old, later writes are disabled, and restart truncates the incomplete record before allowing more writes. |
+| `corruption-and-truncation`, `historical-format-and-lowered-limits` | Independent v1 fixtures check bad headers, lengths, checksums, sealed truncation, missing files, and unsupported versions. Active short tails repair before serving. Historical bytes and tenants survive lower admission limits; unlisted files do not replay. |
+| `rotation`, `compaction`, `compaction-memory-budget` | Rotation and compaction preserve values through restart. A real MANIFEST.tmp collision leaves the old manifest unchanged, disables writes, and prevents append into the uninstalled segment. Compaction retires obsolete sealed files, preserves cold data and an active overwrite; low memory defers it. |
 
-The harness bounds process and hook waits to 10 seconds and uses socket deadlines. Admission ordering comes from the control log rather than sleeps. Subprocess kills do **not** discard the OS page cache and do not demonstrate power-loss durability. The separate persistence model covers their possible stable-storage outcomes. This suite does not make performance claims or compare alternative designs.
+Root `tests/kv-store` also checks read leases across overwrites, shared decoder byte accounting and release on cancellation, shutdown draining of accepted writes under an exact batch cap, immutable payload types, and format parsing. Root `tests/client` covers the client and console. The independent persistence model retains its stable-storage outcomes and bad-order counterexamples.
 
-## Reuse in experiments
+## Coverage limits after removing fault hooks
 
-`kv_validation::Server::start` accepts a binary, data directory, optional control directory, and extra CLI arguments. It checks loopback readiness, exposes the bound address and PID, and can send orderly shutdown separately from process kill. `TestDir` owns a disposable directory. `Controls` arms and releases faults and observes ordered events. `Client` has typed GET/SET and raw `send`, `peek`, and `read_reply`; leave a reply unread to model a slow reader or combine command frames for a pipeline. Keep the client deadline and the server's tested deadline distinct.
+These 19 subprocess scenarios replace the former 20 hook-driven scenarios; they are **not equivalent coverage**. No current test deterministically pauses the real writer before sync/publication, fills the queue while the writer is paused, or kills at each rotation/compaction boundary. Sync, publication, directory-sync, and compaction-output failures are no longer injected at named points. The lost-reply check discards a reply after observing its write, rather than disconnecting before sync. The batch test checks the cap, callbacks, draining, and replay, not a fixed two-record grouping while paused.
 
-`History::request` records a round trip; use `begin`/`finish` for pipelined calls and lost replies. An event records tenant, connection, wire invocation/completion timestamps, and outcome. `History::check_key` checks one tenant/key and propagates the independent checker's search limits as errors. The supplied end-of-observation or recovery boundary extends *only* uncertain SETs. A wire error or timeout may arrive before an accepted SET finishes, or the effect may first appear in replay. Definite replies and GETs retain actual completion times. These per-key checks complement, not replace, the queue order, batch-prefix, and recovery assertions.
+The persistence model still checks ordering requirements, but is not a test of the real filesystem code. Ordinary process kills leave the OS page cache intact. Real EFBIG checks partial-write handling, not physical ENOSPC or failed fsync. The current suite therefore does not certify physical power-loss behavior, nor does it reproduce the entire historical fault matrix. Old hook evidence remains in `docs/results/`; its source and comparison drivers are available at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Benchmark results remain historical; cleanup makes no new throughput claim.
 
-## Comparison correctness
+Process waits are bounded to ten seconds by default; socket operations have deadlines. The real file-size failure scenario requires Unix and Bash and reports an error elsewhere rather than silently skipping.
 
-`kv-compare` runs the correctness fixtures for [the comparison matrix](comparison-matrix.md). Use fault-enabled server binaries. The ordinary blocking server provides the reference for most rows. When a fixture needs an experimental listener, hook, metric, storage format, or transport, it uses the corresponding experimental binary in `baseline` mode.
+## Reusing the harness
 
-```sh
-cargo build --locked -p kv-validation --bins
-cargo build --locked -p kv-store --features fault-injection --bin kv-server
-cargo build --locked -p kv-store --features experiments,fault-injection --bin kv-experiment
-cargo build --locked -p kv-tokio-server --features fault-injection,transport-experiments --bins
-target/debug/kv-compare --list
-target/debug/kv-compare --row A15 --baseline target/debug/kv-server \
-  --tokio-experiment target/debug/kv-tokio-experiment --output a15-correctness
-target/debug/kv-compare --baseline target/debug/kv-server \
-  --experiment target/debug/kv-experiment --storage-experiment target/debug/kv-experiment \
-  --tokio target/debug/kv-tokio-server --tokio-experiment target/debug/kv-tokio-experiment \
-  --historical-server /path/to/kv-server-at-6ad7092 --output comparison-correctness
-```
+`Server::start(binary, data, args)` checks loopback readiness and exposes the address and PID. `start_with_timeout` adds a readiness timeout. Orderly shutdown is separate from process kill. `TestDir` owns disposable storage. The shared `kv-client` supplies typed GET/SET and raw `send`, `peek`, and `read_reply`; retain unread responses for slow-reader checks or combine frames for a pipeline. Keep client and server deadlines distinct.
 
-Repeat `--row` to select rows, or omit it to run all rows. `--baseline-only` skips alternatives and records them as `MISSING`. The historical server must be built separately from `6ad709238830ed93f161b5e16146a2d0dc1068cb`; S08 verifies and saves the v1 files it actually emits. The output directory must not already exist.
-
-Read `results.tsv` for the per-arm verdict, then open the row and arm directories for request histories, hook events, startup and restart observations, and any metrics the fixture collects. Large byte strings are summarized in the saved history; the live checker uses the full bytes. `COUNTEREXAMPLE` means the fixture observed the alternative's specified weaker guarantee and passed its controls. Unexpected replies, missed required hooks, and failed checks are `FAIL`, not an expected counterexample. `EQUIVALENT` means the fixture's assertions held, not that the designs have identical performance or have been proved equivalent. S13's certificate arm is explicitly optional and deferred. Run the matched loads in [the benchmark guide](benchmarks.md) separately before drawing performance conclusions.
+`History::request` records a round trip; use `begin`/`finish` for pipelined calls and lost replies. Events record tenant, connection, invocation/completion times, and outcome. `History::check_key` checks one tenant/key and propagates search limits as errors. The end-of-observation or recovery boundary extends only uncertain SETs: a timeout may arrive before an accepted SET finishes or replay exposes it. Definite replies and GETs retain their actual completion times.

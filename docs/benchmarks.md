@@ -1,5 +1,7 @@
 # Run full-request-path benchmarks
 
+> Historical guide. Benchmark drivers and experimental modes are no longer in the current workspace. Use [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9) for these commands and the exact revisions recorded with each result for reproduction. See [validation.md](validation.md) for current checks.
+
 `kv-bench` drives real subprocesses over loopback TCP. It records per-trial latency distributions and counts, but does not establish correctness or choose an architecture. See [the comparison record](comparison-matrix.md) for the 28 experiments and their status.
 
 Run validation at the end of implementation in an Amp orb. GitHub hosts the repository only; there is no CI or Actions compute. The commands below document local reproduction. Historical measurements used the pinned sources and controls described in their records, including explicitly labeled measurement-only drivers after the owner deferred further tests until final validation.

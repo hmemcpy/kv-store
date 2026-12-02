@@ -1,6 +1,6 @@
 # Persistence model and operation histories
 
-`kv-persistence-model` is a safe Rust crate with no external dependencies. It checks a model of the storage ordering and checks recorded client histories separately. It does not run or share implementation code with the server.
+`kv-persistence-model`, under `tests/persistence-model`, is a safe Rust crate with no external dependencies. It checks a model of the storage ordering and checks recorded client histories separately. It does not run or share implementation code with the server.
 
 ## What can survive a crash
 
@@ -61,7 +61,7 @@ The checker searches all possible orders consistent with the intervals, memoizin
 
 ## Connect these checks to the real server
 
-Use the hook definitions in [the subprocess contract](interfaces.md) and check their placement against the actual system calls and live map changes. A hook name alone does not establish ordering.
+The table below describes the former hook-based integration checks, whose source remains at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Current binaries have no fault hooks. [Current subprocess validation](validation.md) covers ordinary recovery, process kill, partial-write failure, manifest staging failure, and successful compaction; it does not replace every named boundary below. The saved syscall traces above are historical evidence. Code review must still check actual system-call and publication ordering; the model alone cannot establish it.
 
 | Hooks or boundary | What the real test and code review must establish |
 | --- | --- |

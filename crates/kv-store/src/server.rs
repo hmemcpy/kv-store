@@ -1,4 +1,4 @@
-use crate::{Command, Config, Engine, Reply, RequestId, Store, WriteError};
+use crate::{Command, Config, Engine, Reply, Store, WriteError};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -11,26 +11,11 @@ pub fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<()>
     serve(Config::parse(args)?)
 }
 
-#[cfg(feature = "experiments")]
-pub fn run_experiment(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<()> {
-    serve(Config::parse_experiment(args)?)
-}
-
 fn serve(config: Config) -> io::Result<()> {
-    let bound = std::iter::once((config.tenant, config.bind))
-        .chain(config.listeners.iter().copied())
-        .map(|(tenant, addr)| {
-            let listener = TcpListener::bind(addr)?;
-            listener.set_nonblocking(true)?;
-            Ok((tenant, listener))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let listener = TcpListener::bind(config.bind)?;
+    listener.set_nonblocking(true)?;
     let engine = Engine::start(config.clone())?;
     let store = engine.store();
-    let listeners = bound
-        .into_iter()
-        .map(|(id, listener)| Ok((id, listener, engine.tenant_store(id)?)))
-        .collect::<io::Result<Vec<_>>>()?;
     let stdin = {
         let store = store.clone();
         thread::Builder::new()
@@ -53,18 +38,10 @@ fn serve(config: Config) -> io::Result<()> {
     };
     {
         let mut stdout = io::stdout().lock();
-        for (index, (tenant, listener, _)) in listeners.iter().enumerate() {
-            if index == 0 {
-                writeln!(stdout, "LISTENING {}", listener.local_addr()?)?;
-            } else {
-                writeln!(stdout, "TENANT {} {}", tenant.0, listener.local_addr()?)?;
-            }
-        }
+        writeln!(stdout, "LISTENING {}", listener.local_addr()?)?;
         stdout.flush()?;
     }
     let mut workers = Vec::<Worker>::new();
-    let mut next_connection = 0u64;
-    let mut next_listener = 0;
     let result = loop {
         let mut i = 0;
         while i < workers.len() {
@@ -77,50 +54,30 @@ fn serve(config: Config) -> io::Result<()> {
         if store.is_stopping() {
             break Ok(());
         }
-        let mut accepted = None;
-        for _ in 0..listeners.len() {
-            let (_, listener, tenant) = &listeners[next_listener];
-            next_listener = (next_listener + 1) % listeners.len();
-            match listener.accept() {
-                Ok((socket, _)) => {
-                    accepted = Some(Ok((socket, tenant)));
-                    break;
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                    ) => {}
-                Err(e) => {
-                    accepted = Some(Err(e));
-                    break;
-                }
-            }
-        }
-        let Some(accepted) = accepted else {
-            thread::sleep(Duration::from_millis(2));
-            continue;
-        };
-        match accepted {
+        match listener.accept() {
             Ok((socket, _)) if workers.len() == config.connections => {
                 drop(socket);
             }
-            Ok((socket, tenant)) if !store.is_stopping() => {
-                let Some(id) = next_connection.checked_add(1) else {
-                    break Err(io::Error::other("connection IDs exhausted"));
-                };
-                next_connection = id;
-                match Worker::start(socket, id, config.timeout, tenant.clone()) {
+            Ok((socket, _)) if !store.is_stopping() => {
+                match Worker::start(socket, config.timeout, store.clone()) {
                     Ok(worker) => workers.push(worker),
                     Err(e) => eprintln!("starting connection: {e}"),
                 }
             }
             Ok(_) => break Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
             Err(e) => break Err(e),
         }
     };
     store.stop_admission();
-    drop(listeners);
+    drop(listener);
     for worker in &workers {
         let _ = worker.socket.shutdown(Shutdown::Read);
     }
@@ -140,13 +97,13 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(socket: TcpStream, id: u64, timeout: Duration, store: Store) -> io::Result<Self> {
+    fn start(socket: TcpStream, timeout: Duration, store: Store) -> io::Result<Self> {
         socket.set_nonblocking(false)?;
         socket.set_nodelay(true)?;
         let control = socket.try_clone()?;
         let thread = thread::Builder::new()
             .name("kv-client".into())
-            .spawn(move || connection(socket, id, timeout, &store))?;
+            .spawn(move || connection(socket, timeout, &store))?;
         Ok(Self {
             socket: control,
             thread,
@@ -171,7 +128,7 @@ impl Worker {
     }
 }
 
-fn connection(socket: TcpStream, id: u64, timeout: Duration, store: &Store) -> io::Result<()> {
+fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result<()> {
     let mut wire = BufReader::with_capacity(
         4096,
         Socket {
@@ -179,17 +136,9 @@ fn connection(socket: TcpStream, id: u64, timeout: Duration, store: &Store) -> i
             deadline: Instant::now(),
         },
     );
-    let mut request = 0u64;
     while !store.is_stopping() {
-        request = request
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("request IDs exhausted"))?;
-        let id = RequestId {
-            connection: id,
-            request,
-        };
         wire.get_mut().reset(timeout)?;
-        let mut decoder = store.decoder(id);
+        let mut decoder = store.decoder();
         let (reply, close) = loop {
             if store.is_stopping() {
                 return Ok(());
@@ -219,25 +168,20 @@ fn connection(socket: TcpStream, id: u64, timeout: Duration, store: &Store) -> i
                     }
                     break (
                         store
-                            .get_owned(key)
+                            .get(&key)
                             .map_or_else(|reason| Reply::Error(reason.into()), Reply::Value),
                         false,
                     );
                 }
                 Ok(Some(Command::Set { key, value })) => {
                     let (tx, rx) = mpsc::sync_channel(1);
-                    let result = match store.try_set(
-                        id,
-                        key,
-                        value,
-                        decoder.into_reservation(),
-                        move |result| {
+                    let result =
+                        match store.try_set(key, value, decoder.into_reservation(), move |result| {
                             let _ = tx.send(result);
-                        },
-                    ) {
-                        Ok(()) => rx.recv().unwrap_or(Err(WriteError::OutcomeUnknown)),
-                        Err(reason) => Err(reason.into()),
-                    };
+                        }) {
+                            Ok(()) => rx.recv().unwrap_or(Err(WriteError::OutcomeUnknown)),
+                            Err(reason) => Err(reason.into()),
+                        };
                     break (result.map_or_else(Reply::Error, |()| Reply::Ok), false);
                 }
                 Err(error) => {

@@ -1,5 +1,7 @@
 # Immutability pass
 
+> Historical measurements; the boxed payload representation remains operational. Retired benchmark drivers are available at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9). Reproduce results with their recorded revisions, not current binaries.
+
 **Use fixed-length storage for completed keys and values; retain mutation where the store must track changing state.** `Key` and `Value` now use `Box<[u8]>`. This makes their representation smaller and removes unused growth capacity. The public API was already read-only; this is not a new consistency or deep-immutability guarantee.
 
 The measured benefit is about 6% lower sampled peak server memory for 65,536 small entries. There is no reliable general speedup. A possible hot-key slowdown in the first run did not survive longer runs and identical-binary controls. These results justify the small representation change, not a rewrite around immutable maps.

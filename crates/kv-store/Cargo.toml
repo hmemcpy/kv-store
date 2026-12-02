@@ -5,14 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[features]
-fault-injection = []
-transport-experiments = []
-experiments = ["dep:arc-swap"]
-
-[dependencies]
-arc-swap = { version = "1.7", optional = true }
-
 [lints]
 workspace = true
 
@@ -20,7 +12,10 @@ workspace = true
 name = "kv-server"
 path = "src/main.rs"
 
-[[bin]]
-name = "kv-experiment"
-path = "src/bin/experiment.rs"
-required-features = ["experiments"]
+[[test]]
+name = "engine"
+path = "../../tests/kv-store/engine.rs"
+
+[[test]]
+name = "payload"
+path = "../../tests/kv-store/payload.rs"

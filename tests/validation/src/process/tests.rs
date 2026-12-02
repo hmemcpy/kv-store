@@ -11,14 +11,13 @@ fn waits_only_until_the_configured_readiness_deadline() -> Result<()> {
     )?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
 
-    let short =
-        Server::start_with_timeout(&binary, dir.path(), None, &[], Duration::from_millis(20));
+    let short = Server::start_with_timeout(&binary, dir.path(), &[], Duration::from_millis(20));
     assert!(matches!(short, Err(error) if matches!(
         error.downcast_ref::<mpsc::RecvTimeoutError>(),
         Some(mpsc::RecvTimeoutError::Timeout)
     )));
 
-    let ready = Server::start_with_timeout(&binary, dir.path(), None, &[], Duration::from_secs(3))?;
+    let ready = Server::start_with_timeout(&binary, dir.path(), &[], Duration::from_secs(3))?;
     assert_eq!(ready.address(), "127.0.0.1:1".parse()?);
     ready.shutdown()
 }

@@ -10,61 +10,11 @@ const MANIFEST_MAGIC: &[u8; 8] = b"KVSTOREM";
 pub(crate) const SEGMENT_HEADER: usize = 24;
 const LENGTH_HEADER: usize = 16;
 const CHECKSUM: usize = 4;
-const MAX_RECORD_HEADER: usize = LENGTH_HEADER + CHECKSUM;
+const RECORD_HEADER: usize = LENGTH_HEADER + CHECKSUM;
+pub(crate) const RECORD_OVERHEAD: usize = 24;
 const MANIFEST_BASE: usize = 44;
 const MAX_SEALED: usize = 1 << 20;
 pub(crate) const MAX_MANIFEST: usize = MANIFEST_BASE + MAX_SEALED * 16;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum RecordFormat {
-    #[default]
-    V1,
-    V2,
-    TrailingChecksum,
-    LengthOnly,
-}
-
-impl RecordFormat {
-    fn version(self) -> u32 {
-        match self {
-            Self::V1 => 1,
-            Self::V2 => 2,
-            Self::TrailingChecksum => 3,
-            Self::LengthOnly => 4,
-        }
-    }
-
-    fn from_version(version: u32) -> io::Result<Self> {
-        match version {
-            1 => Ok(Self::V1),
-            2 => Ok(Self::V2),
-            3 => Ok(Self::TrailingChecksum),
-            4 => Ok(Self::LengthOnly),
-            _ => Err(invalid("unsupported segment version")),
-        }
-    }
-
-    const fn header_checksum(self) -> bool {
-        matches!(self, Self::V1 | Self::V2)
-    }
-
-    const fn trailing_checksum(self) -> bool {
-        !matches!(self, Self::LengthOnly)
-    }
-
-    const fn header_len(self) -> usize {
-        LENGTH_HEADER + if self.header_checksum() { CHECKSUM } else { 0 }
-    }
-
-    pub(crate) const fn overhead(self) -> usize {
-        self.header_len()
-            + if self.trailing_checksum() {
-                CHECKSUM
-            } else {
-                0
-            }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SegmentId(pub(crate) u64);
@@ -214,15 +164,11 @@ pub(crate) fn parse_manifest(bytes: &[u8]) -> io::Result<Manifest> {
     })
 }
 
-pub(crate) fn write_segment_header(
-    out: &mut impl Write,
-    id: SegmentId,
-    format: RecordFormat,
-) -> io::Result<()> {
+pub(crate) fn write_segment_header(out: &mut impl Write, id: SegmentId) -> io::Result<()> {
     let mut header = [0; SEGMENT_HEADER];
     let whole = [
         SEGMENT_MAGIC.as_slice(),
-        &format.version().to_le_bytes(),
+        &1u32.to_le_bytes(),
         &id.0.to_le_bytes(),
     ];
     let mut cursor = header.as_mut_slice();
@@ -234,29 +180,27 @@ pub(crate) fn write_segment_header(
     out.write_all(&header)
 }
 
-pub(crate) fn read_segment_header(
-    input: &mut impl Read,
-    id: SegmentId,
-) -> io::Result<RecordFormat> {
+pub(crate) fn read_segment_header(input: &mut impl Read, id: SegmentId) -> io::Result<()> {
     let mut header = [0; SEGMENT_HEADER];
     input.read_exact(&mut header)?;
     if header.get(..8) != Some(SEGMENT_MAGIC) || crc(&[&header[..20]]) != u32_at(&header, 20)? {
         return Err(invalid("bad segment header or checksum"));
     }
-    let format = RecordFormat::from_version(u32_at(&header, 8)?)?;
+    if u32_at(&header, 8)? != 1 {
+        return Err(invalid("unsupported segment version"));
+    }
     if u64_at(&header, 12)? != id.0 {
         return Err(invalid("segment identity mismatch"));
     }
-    Ok(format)
+    Ok(())
 }
 
-pub(crate) fn record_len(format: RecordFormat, key: &Key, value: &Value) -> usize {
-    format.overhead() + key.as_bytes().len() + value.as_bytes().len()
+pub(crate) fn record_len(key: &Key, value: &Value) -> usize {
+    RECORD_OVERHEAD + key.as_bytes().len() + value.as_bytes().len()
 }
 
 pub(crate) fn write_record(
     out: &mut impl Write,
-    format: RecordFormat,
     tenant: TenantId,
     key: &Key,
     value: &Value,
@@ -270,29 +214,18 @@ pub(crate) fn write_record(
     let value_len = u32::try_from(value.len())
         .map_err(io::Error::other)?
         .to_le_bytes();
-    // V2 deliberately changes the wire layout while retaining the same
-    // checksum guarantees and byte count. It cannot use the V1 decoder.
-    let (first, second) = if format == RecordFormat::V2 {
-        (value_len, key_len)
-    } else {
-        (key_len, value_len)
-    };
-    let mut header = [0; MAX_RECORD_HEADER];
+    let mut header = [0; RECORD_HEADER];
     let mut cursor = header.as_mut_slice();
-    for field in [tenant.as_slice(), &first, &second] {
+    for field in [tenant.as_slice(), &key_len, &value_len] {
         cursor.write_all(field)?;
     }
-    if format.header_checksum() {
-        let checksum = crc(&[&header[..LENGTH_HEADER]]).to_le_bytes();
-        header[LENGTH_HEADER..].copy_from_slice(&checksum);
-    }
-    let header = &header[..format.header_len()];
+    let checksum = crc(&[&header[..LENGTH_HEADER]]).to_le_bytes();
+    header[LENGTH_HEADER..].copy_from_slice(&checksum);
+    let header = header.as_slice();
     for part in [header, key, value] {
         out.write_all(part)?;
     }
-    if format.trailing_checksum() {
-        out.write_all(&crc(&[header, key, value]).to_le_bytes())?;
-    }
+    out.write_all(&crc(&[header, key, value]).to_le_bytes())?;
     Ok(())
 }
 
@@ -305,33 +238,25 @@ pub(crate) fn byte_buffer(len: usize) -> io::Result<Vec<u8>> {
 
 pub(crate) fn read_record(
     input: &mut impl Read,
-    format: RecordFormat,
     remaining: u64,
     scratch_budget: usize,
 ) -> io::Result<Record> {
-    if remaining < format.header_len() as u64 {
+    if remaining < RECORD_HEADER as u64 {
         return Ok(Record::ShortTail);
     }
-    let mut buffer = [0; MAX_RECORD_HEADER];
-    let header = &mut buffer[..format.header_len()];
+    let mut buffer = [0; RECORD_HEADER];
+    let header = buffer.as_mut_slice();
     input.read_exact(header)?;
-    if format.header_checksum()
-        && crc(&[&header[..LENGTH_HEADER]]) != u32_at(header, LENGTH_HEADER)?
-    {
+    if crc(&[&header[..LENGTH_HEADER]]) != u32_at(header, LENGTH_HEADER)? {
         return Err(invalid("bad record header checksum"));
     }
     let tenant = TenantId(u64_at(header, 0)?);
-    let (key_offset, value_offset) = if format == RecordFormat::V2 {
-        (12, 8)
-    } else {
-        (8, 12)
-    };
-    let kl = usize::try_from(u32_at(header, key_offset)?).map_err(io::Error::other)?;
-    let vl = usize::try_from(u32_at(header, value_offset)?).map_err(io::Error::other)?;
+    let kl = usize::try_from(u32_at(header, 8)?).map_err(io::Error::other)?;
+    let vl = usize::try_from(u32_at(header, 12)?).map_err(io::Error::other)?;
     if kl > MAX_KEY || vl > MAX_VALUE {
         return Err(invalid("record lengths exceed format limits"));
     }
-    let encoded = format.overhead() + kl + vl;
+    let encoded = RECORD_OVERHEAD + kl + vl;
     if remaining < encoded as u64 {
         return Ok(Record::ShortTail);
     }
@@ -342,12 +267,10 @@ pub(crate) fn read_record(
     let mut value = byte_buffer(vl)?;
     input.read_exact(&mut key)?;
     input.read_exact(&mut value)?;
-    if format.trailing_checksum() {
-        let mut checksum = [0; CHECKSUM];
-        input.read_exact(&mut checksum)?;
-        if crc(&[header, &key, &value]) != u32::from_le_bytes(checksum) {
-            return Err(invalid("bad record checksum"));
-        }
+    let mut checksum = [0; CHECKSUM];
+    input.read_exact(&mut checksum)?;
+    if crc(&[header, &key, &value]) != u32::from_le_bytes(checksum) {
+        return Err(invalid("bad record checksum"));
     }
     Ok(Record::Verified(VerifiedRecord(
         tenant,
@@ -358,4 +281,5 @@ pub(crate) fn read_record(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/kv-store/format.rs"]
 mod tests;
