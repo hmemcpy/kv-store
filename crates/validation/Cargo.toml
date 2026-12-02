@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+kv-client = { path = "../client" }
 kv-persistence-model = { path = "../persistence-model" }
 
 [[bin]]

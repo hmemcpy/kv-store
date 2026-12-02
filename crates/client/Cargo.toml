@@ -1,0 +1,14 @@
+[package]
+name = "kv-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Blocking binary-safe GET/SET client and console for kv-store"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "kv-cli"
+path = "src/main.rs"

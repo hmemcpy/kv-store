@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/kv-store",
+    "crates/client",
     "crates/validation",
     "crates/persistence-model",
     "crates/bench",

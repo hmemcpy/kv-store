@@ -34,4 +34,26 @@ cargo run --release -p kv-tokio-server --bin kv-tokio-server -- --data-dir ./dat
 
 Run only one owner of a data directory. Type `shutdown` on the server's stdin for orderly draining. The server prints its bound address after durable initialization and recovery. See [storage format and options](docs/storage-format.md), [subprocess validation](docs/validation.md), and [benchmark method](docs/benchmarks.md).
 
+## Client and console
+
+The standalone `kv-client` crate provides a blocking, binary-safe Rust client with no external dependencies. Both server implementations use the same protocol; validation and benchmarks reuse this client. See [the client API and console guide](crates/client/README.md) for reply types, timeouts, error handling and byte escapes.
+
+For time to type commands, start the server with `--io-timeout-ms 60000`; its default idle/request deadline is five seconds. With a server running, start the console in another terminal:
+
+```sh
+cargo run -p kv-client --bin kv-cli -- --addr 127.0.0.1:6379
+```
+
+```text
+kv> SET greeting "hello world"
+OK
+kv> GET greeting
+"hello world"
+kv> GET missing
+(nil)
+kv> QUIT
+```
+
+Commands can also come from piped stdin. `QUIT` and EOF close the client, not the server. The client never retries a write automatically; a lost acknowledgement may mean the write committed.
+
 The common process interface and opt-in fault controls are documented in [docs/interfaces.md](docs/interfaces.md). Fault controls must never be enabled in the normal server binary. Killing a process leaves the OS cache intact, so power-loss claims require the separate persistence model or a crash-capable storage environment.
