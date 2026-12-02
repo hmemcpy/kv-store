@@ -6,7 +6,7 @@ All integers are unsigned and little-endian. CRCs are CRC-32C (Castagnoli), refl
 
 - `LOCK`: persistent file used for the exclusive OS lock. Its presence does not mean a process owns the directory.
 - `MANIFEST`: eight magic bytes `KVSTOREM`, `u32` version (1), `u64` generation, `u64` highest allocated final segment ID, `u64` active ID, `u32` sealed count, an ordered array of (`u64` ID, `u64` exact file length), and `u32` CRC over everything preceding it. `MANIFEST.tmp` is the staging file.
-- `segment-{id:020}.aof`: eight magic bytes `KVSTOREA`, `u32` version (1), `u64` segment ID, and `u32` CRC over those first 20 bytes. Records start at byte 24. `compaction.tmp` is an unlisted rewrite until it receives its final segment name.
+- `segment-{id:020}.aof`: eight magic bytes `KVSTOREA`, `u32` version (1), `u64` segment ID, and `u32` CRC over those first 20 bytes. Records start at byte 24. Startup recognizes `compaction.tmp` as an unlisted temporary file for compatibility; the server does not create it.
 
 ## AOF record
 
@@ -36,10 +36,9 @@ The default bind address is `127.0.0.1:0` and the default tenant is 1. Run with 
 | Tenant and node logical quotas | 512 MiB each, charged for keys and current values |
 | Log disk budget | 8 GiB, charged for encoded log bytes including overwrites |
 | Batch cap and segment target | 4 MiB and 64 MiB |
-| Compaction memory and minimum reclaim | 1 GiB and 256 MiB |
 | Socket I/O timeout | 5 seconds |
 
-The segment target is checked between batches, so a single batch in a fresh segment can exceed it. The hard log budget still applies. Compaction rewrites a snapshot of the sealed prefix only when the encoded replacement is at most half the snapshot size and saves at least the configured minimum. The rewrite reserves bytes for its output and leaves room for incoming writes and filesystem metadata. It also budgets its input list, replay map, fixed I/O buffer, and transient record. A budget miss skips the rewrite; it does not bypass admission or compact the active segment. Rotations while a rewrite runs can extend the sealed list. The writer installs the replacement ahead of that newer suffix and keeps the active segment last for recovery.
+The segment target is checked between batches, so a single batch in a fresh segment can exceed it. The hard log budget still applies. Every SET consumes encoded log space, including same-size or shrinking overwrites. Rotation retains all listed segments. A SET that does not fit, including any required new segment header, is rejected before append. GET remains available; restarting does not reclaim obsolete records. Compaction is a [deliberately omitted extension](architecture.md#7-compaction). Existing compacted v1 layouts replay in manifest order, even when a sealed segment has a higher ID than the active segment.
 
 ## Controls
 

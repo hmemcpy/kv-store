@@ -8,7 +8,7 @@ The single-node store exposes GET and SET. Explicit concurrency and recovery gua
 
 The server runs on one machine and binds to loopback. All local clients are trusted and share one configured, stable tenant ID. Internally, a tenant registry maps IDs to stores, and persisted records contain that ID. Multiple authenticated tenants and distribution are future extensions. The live dataset fits in RAM. Keys and values are byte sequences.
 
-The baseline uses Rust's standard library, blocking TCP connections, a dedicated writer thread, and a background compactor. Tokio is permitted in tests, benchmarks, and the TCP connection layer. The optional async connection layer uses the same writer and guarantees. Numeric limits below are starting assumptions; the [comparison record](comparison-matrix.md) gives measurements and their limits.
+The baseline uses Rust's standard library, blocking TCP connections, and a dedicated writer thread. Compaction is omitted: overwritten records consume disk budget until writes must be refused. The optional Tokio connection layer uses the same writer and guarantees and is outside the default build. Numeric limits below are starting assumptions; the [comparison record](comparison-matrix.md) gives measurements and their limits.
 
 The durability promise assumes a local filesystem and storage device that honor successful file and directory synchronization. Later storage damage is a separate failure mode. Checksums detect accidental corruption with finite probability.
 
@@ -36,8 +36,6 @@ flowchart LR
   Writer -->|append and sync| AOF[Active AOF segment]
   Writer -->|publish| Maps
   Writer -->|result| Connections
-  Sealed[Sealed AOF segments] --> Compactor
-  Compactor --> Replacement[Compacted segment]
   Writer --> Manifest[Manifest installation]
 ```
 
@@ -47,7 +45,7 @@ The writer queue uses a bounded multi-producer, single-consumer channel. Each jo
 
 A dedicated process-level exclusive lock protects the data directory throughout recovery and serving. A persistent marker file alone is insufficient because crashes leave stale markers. The implementation must use an OS-backed lock available on the selected Rust/platform target.
 
-On graceful shutdown, stop admission, finish accepted writes, finish or abandon compaction safely, and join worker threads. Crash recovery remains necessary even with orderly shutdown support.
+On graceful shutdown, stop admission, finish accepted writes, and join worker threads. Crash recovery remains necessary even with orderly shutdown support.
 
 ## Why this concurrency model
 
@@ -99,7 +97,7 @@ Review gates include cargo fmt, cargo check, and cargo clippy across all targets
 
 ## Admission, batching, and failure results
 
-Starting configurable limits are 128 active connections, 1 KiB keys, and 1 MiB values. Cap header length, argument count, total request size, queued job count, and total in-flight bytes. Reserve memory before reading a declared body. Configure tenant and node logical-data quotas, with additional process headroom for map overhead, connection stacks, reader-retained values, and compaction.
+Starting configurable limits are 128 active connections, 1 KiB keys, and 1 MiB values. Cap header length, argument count, total request size, queued job count, and total in-flight bytes. Reserve memory before reading a declared body. Configure tenant and node logical-data quotas, with additional process headroom for map overhead, connection stacks, and reader-retained values.
 
 The writer checks quota changes in accepted order, including earlier accepted writes in its current batch. Before append, prepare the owned values and reserve any required map capacity where feasible. A successful disk sync must not be followed by an avoidable allocation failure during publication. Unexpected fatal publication failure ends serving and relies on replay.
 
@@ -133,45 +131,36 @@ A short active tail can also result from later damage. Automatic repair relies o
 
 New binaries retain decoders for supported older versions. Unknown versions stop startup. A format upgrade can rewrite recovered state into the new format and durably switch the manifest. Downgrades require explicit compatibility support. Restoring an old backup would discard subsequent writes.
 
-## Manifest, rotation, and online compaction
+## Manifest and rotation
 
-The checksummed manifest contains its format version, generation, an ordered list of sealed segment identities and exact lengths, and one active segment identity. Filenames are unique and never reused. Exactly one coordinator, the writer, installs manifests. The compactor proposes a completed replacement.
+The checksummed manifest contains its format version, generation, an ordered list of sealed segment identities and exact lengths, and one active segment identity. Filenames are unique and never reused. Exactly one coordinator, the writer, installs manifests.
 
 To rotate, finish and sync the current batch, create the next active segment, sync its header, and sync its directory entry. Write a temporary manifest, sync it, atomically rename it over the current manifest, and sync the directory. Only then append to the new segment. An uncertain directory-sync result pauses writes and retains all potentially referenced files.
-
-To compact, replay the entire sealed prefix and keep the latest value per tenant/key. Write one SET for each resulting entry into a new segment. The writer continues appending to the active segment. Sync the replacement and its directory entry, then replace the sealed prefix in the manifest while retaining the same active segment. Delete obsolete files only after the new manifest is durable.
 
 | Crash boundary | Recovery |
 |---|---|
 | Before rotation manifest replacement | Old manifest, new unlisted segment ignored |
 | Rotation rename before directory sync | Either manifest, with identical data because new segment is still empty |
-| During compacted output creation | Original sealed prefix plus active segment |
-| Compaction rename before directory sync | Either sealed prefix, followed by the same active segment |
-| During obsolete-file deletion | New manifest, leftover unlisted files ignored |
 
 Startup cleanup considers only recognizable unreferenced files in the owned data directory after validating the manifest. A missing manifest in an existing data directory is an error. Fresh initialization is permitted only for a new empty directory and durably installs the first segment and manifest before serving.
 
-Compaction requires memory as well as disk. Replaying the sealed prefix builds an additional map that can approach the live dataset's size. This baseline reserves a separate compaction memory budget and delays compaction if it cannot fit. Persistent maps or external-memory compaction are alternatives with greater implementation cost. Disk pressure may then require rejecting writes.
-
-Allow one compaction at a time. Start after meaningful reclaimable space accumulates, initially around twice the estimated compacted size with at least 256 MiB reclaimable. Those thresholds are tuning assumptions. Reserve disk for current segments, compacted output, writes accepted during the rewrite, and filesystem headroom. Charge encoded append bytes even for same-sized overwrites. All actual disk failures still follow the uncertain-outcome contract.
+Compaction is not implemented. Charge encoded append bytes even for same-sized overwrites and reject writes that exceed the disk budget before append. Reads remain available. Restart does not reclaim old records. Existing compacted files remain readable. An [offline maintenance extension](architecture.md#7-compaction) would write and sync replacement files, durably install a new manifest, then delete obsolete files; it would require space for both file sets and separate interruption tests.
 
 ## Verification and performance
 
-Integration tests run the server as a subprocess with a temporary data directory and real loopback clients. Controlled hooks pause or terminate it at append, synchronization, publication, rotation, and manifest installation boundaries. Fault injection covers partial writes, append errors, sync failures, and directory-sync failures.
+Maintained integration tests run the server as a subprocess with a temporary data directory and real loopback clients. They cover protocol handling, admission, ordering, restart, corruption, process termination, partial append failure, rotation, and disk-budget refusal across restarts. Both transports share the same checks. See [validation coverage](validation.md) for the exact scenarios and limitations.
 
-Verify every acknowledged write after restart, allowing later overwrites. Verify incomplete active tails, corrupted lengths, payload corruption, truncated sealed files, missing files, and unsupported versions. Repeat restart after tail repair and after compaction. Write a newer value into the active segment while compacting its older value and verify that recovery returns the newer one under either manifest.
+Verify every acknowledged write after restart, allowing later overwrites. Verify incomplete active tails, corrupted lengths, payload corruption, truncated sealed files, missing files, and unsupported versions. Repeat restart after tail repair and disk exhaustion. Fixtures verify that existing compacted layouts replay in manifest order, not numeric filename order.
 
-Exercise binary payloads, empty keys and values, split delimiters, pipelining, limits, BUSY, quota rejection, lost replies, and a second process attempting to use the data directory. Pause synchronization and verify other connections can read the old value while the originating connection preserves SET/GET order.
+Exercise binary payloads, empty keys and values, split delimiters, pipelining, limits, BUSY, quota rejection, lost replies, and a second process attempting to use the data directory. Current binaries have no fault hooks; deterministic sync/publication pauses and injected sync failures belong to the source-pinned comparison suite, not current subprocess coverage.
 
 Killing a process leaves the OS page cache intact. Power-loss testing must separately model which file contents and directory changes became durable, including both possible manifest outcomes before directory synchronization.
 
-Measure throughput alongside p50/p99 latency and rejection rate. Split SET latency into queue wait, append/sync, and publication. Measure GET lock wait and socket output time. Compare a hot-key workload, many distinct keys, read-heavy traffic, large overwrites, slow clients, and compaction running concurrently. Track process memory, retained values, queue bytes, disk bytes, batch size, and restart time.
-
-Expected write limits are synchronization latency and disk bandwidth. Large batches can increase publication lock time. Compaction competes for disk, CPU, and memory. Checksumming, hashing, allocation, and byte copies may become visible for large payloads. These are measurement hypotheses.
+Expected write limits are synchronization latency and disk bandwidth. Large batches can increase publication lock time. Checksumming, hashing, allocation, and byte copies may become visible for large payloads. Performance results are historical measurements, not current acceptance thresholds or hardware capacity guarantees.
 
 ## Required comparative validation
 
-Every design decision must have an integration scenario comparing it with a credible alternative. This includes the writer, data structures, synchronization, channels, execution model, persistence, protocol, admission, and recovery policies. A decision is provisional until its comparison has been run and its results recorded. Benchmarks establish advantages within measured conditions. Correctness comes from explicit invariants, history checks, and recovery tests, with the fault model stated.
+The following is the historical comparison plan for the source-pinned [comparison record](comparison-matrix.md), including compaction alternatives. These experiments are not supported runtime modes or requirements for the assignment's end-to-end demo. Benchmarks establish advantages within measured conditions. Correctness comes from explicit invariants, history checks, and recovery tests, with the fault model stated.
 
 Use a common subprocess and loopback-client harness. Each alternative must exercise the complete request path and preserve the same workload, resource budget, and guarantees wherever possible. Where an alternative changes guarantees, report that difference alongside its timings. Comparison variants can be separate experimental binaries or narrow interchangeable components. They need not become supported runtime modes. A few variants can cover several related decisions, with individual experiments isolating one change at a time.
 
@@ -231,7 +220,7 @@ The deliverable for each decision is a runnable integration scenario, the altern
 
 Whole-tenant placement across nodes is the first distribution option. Splitting a tenant by key becomes useful when one tenant outgrows a node. Replication requires a separate acknowledgement and failover contract. Multi-GB values would require streamed disk blobs and a different memory/storage policy. Certificate-based tenant binding could replace the current trusted-loopback assignment.
 
-The design follows the assignment's requirements for assumptions, architecture, protocol, data structures, durability, concurrency, errors, limits, and testing. Online compaction and the tenant abstraction are deliberate design choices. Their costs are included above.
+The design covers the assignment's assumptions, architecture, protocol, data structures, durability, concurrency, errors, limits, and testing. Offline compaction, authenticated tenants, and distribution remain extensions rather than requirements for the working demonstration.
 
 - [Redis protocol specification](https://redis.io/docs/latest/develop/reference/protocol-spec/)
 - [Redis persistence and group commit](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)

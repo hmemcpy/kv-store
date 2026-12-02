@@ -11,9 +11,7 @@ pub enum Scenario {
     AcknowledgeBeforePublication,
     UnsyncedRotationEntry,
     UnsyncedManifestContents,
-    UnsyncedCompactionOutput,
     WriteBeforeRotationIsDurable,
-    DeleteBeforeCompactionIsDurable,
     LogDefiniteRejection,
     AppendBeforeTailRepairIsDurable,
     ProcessRestart,
@@ -32,7 +30,7 @@ pub type Values = BTreeMap<(u8, u8), Write>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Write {
-    /// Fixture provenance, preserved across compaction even for identical values.
+    /// Distinguishes accepted writes even when their values are identical.
     pub id: u8,
     pub tenant: u8,
     pub key: u8,
@@ -97,7 +95,6 @@ impl std::error::Error for FixtureError {}
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Name {
     Segment(u8),
-    CompactionTemp,
     ManifestTemp,
     Manifest,
 }
@@ -109,7 +106,6 @@ type Directory = BTreeMap<Name, usize>;
 enum DirEdit {
     Link(Name, usize),
     Rename(Name, Name, usize),
-    Unlink(Name),
 }
 
 impl DirEdit {
@@ -121,9 +117,6 @@ impl DirEdit {
             Self::Rename(from, to, id) => {
                 directory.remove(&from);
                 directory.insert(to, id);
-            }
-            Self::Unlink(name) => {
-                directory.remove(&name);
             }
         }
     }
@@ -665,57 +658,14 @@ pub fn run_scenario(scenario: Scenario) -> Result<Vec<Boundary>, FixtureError> {
     run.disk.sync_directory();
     run.boundary("rotation stable")?;
 
-    // Build the replacement by replaying the sealed bytes, never the live map.
-    let sealed = run.disk.file_mut(Name::Segment(1))?;
-    let (records, _) = segment_records(&sealed.issued, 1).map_err(|_| FixtureError)?;
-    let mut compacted = Values::new();
-    for w in records {
-        w.apply(&mut compacted);
-    }
-    run.disk.create(Name::CompactionTemp);
-    run.disk.append(Name::CompactionTemp, &[3, !3])?;
-    run.boundary("compaction output created")?;
-    let mut output = compacted.into_values();
-    if let Some(first) = output.next() {
-        run.disk.append(Name::CompactionTemp, &first.bytes())?;
-    }
-    run.boundary("compaction output partly written")?;
     if scenario != Scenario::WriteBeforeRotationIsDurable {
         run.append(2, active_latest)?;
-        run.boundary("active overwrite during compaction, before sync")?;
+        run.boundary("active overwrite after rotation, before sync")?;
         run.disk.sync_file(Name::Segment(2))?;
         run.publish(active_latest);
         run.acknowledged.push(active_latest);
     }
-    for w in output {
-        run.disk.append(Name::CompactionTemp, &w.bytes())?;
-    }
-    if scenario != Scenario::UnsyncedCompactionOutput {
-        run.disk.sync_file(Name::CompactionTemp)?;
-    }
-    run.boundary("compaction output synced")?;
-    run.disk.rename(Name::CompactionTemp, Name::Segment(3))?;
-    run.boundary("compaction output renamed, directory not synced")?;
-    run.disk.sync_directory();
-    run.boundary("compaction output entry synced")?;
-    let output_len = u8::try_from(run.disk.file_mut(Name::Segment(3))?.issued.len())
-        .map_err(|_| FixtureError)?;
-    run.manifest(3, 2, &[[3, output_len]])?;
-    run.boundary("compaction manifest temp written")?;
-    run.disk.sync_file(Name::ManifestTemp)?;
-    run.boundary("compaction before manifest rename")?;
-    run.disk.rename(Name::ManifestTemp, Name::Manifest)?;
-    run.boundary("compaction renamed, directory not synced")?;
-    if scenario == Scenario::DeleteBeforeCompactionIsDurable {
-        run.disk.edit(DirEdit::Unlink(Name::Segment(1)));
-        run.boundary("deleted obsolete segment before durable compaction")?;
-    }
-    run.disk.sync_directory();
-    run.boundary("compaction stable / before obsolete deletion")?;
-    run.disk.edit(DirEdit::Unlink(Name::Segment(1)));
-    run.boundary("during obsolete deletion")?;
-    run.disk.sync_directory();
-    run.boundary("obsolete deletion synced")?;
+    run.boundary("active overwrite acknowledged")?;
 
     // Some writes issued, never published; recovery may accept only a complete
     // prefix, even if an I/O error left part of the second record in the file.

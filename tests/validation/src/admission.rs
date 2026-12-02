@@ -311,15 +311,21 @@ pub fn disk_budget(binary: &Path) -> Result<()> {
         client.get(b"hot")?,
         bulk(&last),
     )?;
-    equal(
-        "definite rejection did not log",
-        {
-            server.shutdown()?;
-            let server = f.start(&args)?;
-            let reply = server.connect()?.get(b"hot")?;
-            server.shutdown()?;
-            reply
-        },
-        bulk(&last),
-    )
+    server.shutdown()?;
+    for _ in 0..2 {
+        let server = f.start(&args)?;
+        let mut client = server.connect()?;
+        error(
+            "restart does not reclaim log space",
+            client.set(b"hot", &[255; 120])?,
+            "DISK_LIMIT",
+        )?;
+        equal(
+            "definite rejection did not log or publish",
+            client.get(b"hot")?,
+            bulk(&last),
+        )?;
+        server.shutdown()?;
+    }
+    Ok(())
 }

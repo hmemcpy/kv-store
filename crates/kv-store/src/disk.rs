@@ -11,7 +11,7 @@ use std::{
 const MANIFEST_NAME: &str = "MANIFEST";
 const MANIFEST_TEMP: &str = "MANIFEST.tmp";
 const LOCK_NAME: &str = "LOCK";
-pub(crate) const COMPACTION_TEMP: &str = "compaction.tmp";
+const COMPACTION_TEMP: &str = "compaction.tmp";
 
 pub(crate) struct Directory {
     path: PathBuf,
@@ -117,9 +117,6 @@ impl Directory {
     pub(crate) fn sync(&self) -> io::Result<()> {
         self.handle.sync_all()
     }
-    pub(crate) fn temp_path(&self) -> PathBuf {
-        self.path.join(COMPACTION_TEMP)
-    }
 
     pub(crate) fn create_active(&self, id: SegmentId) -> io::Result<Active> {
         let mut file = OpenOptions::new()
@@ -149,15 +146,6 @@ impl Directory {
         file.sync_all()?;
         fs::rename(staged, self.path.join(MANIFEST_NAME))?;
         self.sync()
-    }
-
-    pub(crate) fn finish_output(&self, id: SegmentId) -> io::Result<()> {
-        fs::rename(self.temp_path(), self.path.join(segment_name(id)))?;
-        self.sync()
-    }
-
-    pub(crate) fn remove_sealed(&self, sealed: Sealed) -> io::Result<()> {
-        fs::remove_file(self.path.join(segment_name(sealed.id)))
     }
 
     fn read_manifest(&self) -> io::Result<Option<Manifest>> {
@@ -204,12 +192,12 @@ impl Directory {
         };
         for sealed in &manifest.sealed {
             let mut replay = self.open_replay(sealed.id, Some(sealed.len))?;
-            while let Some(record) = replay.next(usize::MAX)? {
+            while let Some(record) = replay.next()? {
                 apply(record)?;
             }
         }
         let mut replay = self.open_replay(manifest.active, None)?;
-        while let Some(record) = replay.next(usize::MAX)? {
+        while let Some(record) = replay.next()? {
             apply(record)?;
         }
         let len = replay.position;
@@ -262,7 +250,7 @@ impl Directory {
         Ok((manifest, active, disk_bytes))
     }
 
-    pub(crate) fn open_replay(&self, id: SegmentId, exact_len: Option<u64>) -> io::Result<Replay> {
+    fn open_replay(&self, id: SegmentId, exact_len: Option<u64>) -> io::Result<Replay> {
         let path = self.path.join(segment_name(id));
         if !fs::symlink_metadata(&path)?.is_file() {
             return Err(format::invalid("segment is not a regular file"));
@@ -291,7 +279,7 @@ pub(crate) fn next_generation(g: Generation) -> io::Result<Generation> {
         .ok_or_else(|| format::invalid("manifest generation exhausted"))
 }
 
-pub(crate) struct Replay {
+struct Replay {
     reader: BufReader<File>,
     remaining: u64,
     position: u64,
@@ -299,11 +287,11 @@ pub(crate) struct Replay {
 }
 
 impl Replay {
-    pub(crate) fn next(&mut self, scratch_budget: usize) -> io::Result<Option<VerifiedRecord>> {
+    fn next(&mut self) -> io::Result<Option<VerifiedRecord>> {
         if self.remaining == 0 {
             return Ok(None);
         }
-        match format::read_record(&mut self.reader, self.remaining, scratch_budget)? {
+        match format::read_record(&mut self.reader, self.remaining)? {
             Record::ShortTail if self.sealed => {
                 Err(format::invalid("incomplete record in sealed segment"))
             }

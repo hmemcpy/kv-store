@@ -1,6 +1,6 @@
 # kv-store
 
-A small durable Rust key-value store with a separate read path, an append-only log, and online compaction. The [server architecture](docs/architecture.md) explains the design and maps the assignment requirements to the implementation.
+A small durable Rust key-value store with a separate read path and a segmented append-only log. The [server architecture](docs/architecture.md) explains the design and maps the assignment requirements to the implementation.
 
 The main path is the blocking server and client/console. `cargo build` builds only those two packages. Only operational code lives in `crates/`; maintained tests, the subprocess validator, and the independent persistence model live in root `tests/`.
 
@@ -12,7 +12,7 @@ The server accepts the binary-safe RESP2 `GET key` and `SET key value` subset on
 
 Disk durability assumes the local filesystem and device honor successful file and directory synchronization. A timeout or lost reply can mean an unknown outcome; retrying is another unconditional write. Corruption is not silently repaired. Only an incomplete active tail is repairable under the stated crash model.
 
-The dataset fits in RAM. Authentication, distribution, replication, and huge streamed values are outside the supported baseline. See the design for quotas, disk headroom, recovery, and compaction requirements.
+The dataset fits in RAM. Compaction is deliberately omitted: overwrites consume log space, SETs that exceed the disk budget are rejected, and restart does not reclaim obsolete records. GET remains available at the disk limit. [Offline compaction](docs/architecture.md#7-compaction) is a proposed extension, not an available command. Authentication, distribution, replication, and huge streamed values are also outside the supported baseline.
 
 ## Documentation
 
@@ -29,7 +29,7 @@ GitHub hosts the repository only; there is no CI or GitHub Actions compute. Run 
 bash scripts/check.sh
 ```
 
-This runs compiler, formatting, lint, unit/integration and compile-fail tests, 19 subprocess scenarios against each server, and rejection of unsupported experiment, fault-control, and metrics flags. It uses the whole workspace, including the optional transport. No experimental binary or historical checkout is required. See [validation coverage and limits](docs/validation.md). Process kills and the persistence model do not certify physical power-loss behavior.
+This runs compiler, formatting, lint, unit/integration and compile-fail tests, 17 subprocess scenarios against each server, and rejection of unsupported experiment, fault-control, metrics, and compaction flags. It uses the whole workspace, including the optional transport. No experimental binary or historical checkout is required. See [validation coverage and limits](docs/validation.md). Process kills and the persistence model do not certify physical power-loss behavior.
 
 ## End-to-end demo (blocking server)
 
@@ -70,7 +70,7 @@ The common process interface is documented in [docs/interfaces.md](docs/interfac
 <details>
 <summary>Optional Tokio transport (outside the default build)</summary>
 
-The `kv-tokio-server` package changes only connection scheduling. Its [entry point](crates/tokio-server/src/main.rs) delegates to a private [transport module](crates/tokio-server/src/transport.rs). It uses the same configuration, decoder, byte accounting, writer, recovery, and compactor. Recovery and writer shutdown run outside the async runtime; file synchronization stays on dedicated threads.
+The `kv-tokio-server` package changes only connection scheduling. Its [entry point](crates/tokio-server/src/main.rs) delegates to a private [transport module](crates/tokio-server/src/transport.rs). It uses the same configuration, decoder, byte accounting, writer, and recovery. Recovery and writer shutdown run outside the async runtime; file synchronization stays on dedicated threads.
 
 Build it explicitly with `cargo build --locked -p kv-tokio-server`. It accepts the same server options. `scripts/check.sh` always validates both transports, even though ordinary `cargo build` omits Tokio. The blocking server remains the demo path.
 

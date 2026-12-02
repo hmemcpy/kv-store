@@ -47,12 +47,7 @@ fn either_manifest_replays_identical_data_and_the_active_overwrite_wins() -> Res
             2,
         ),
         ("rotation stable", BTreeSet::from([2]), 2),
-        (
-            "compaction renamed, directory not synced",
-            BTreeSet::from([2, 3]),
-            5,
-        ),
-        ("during obsolete deletion", BTreeSet::from([3]), 5),
+        ("active overwrite acknowledged", BTreeSet::from([2]), 5),
     ] {
         let boundary = at(&report, name)?;
         assert_eq!(
@@ -175,7 +170,7 @@ fn tail_repair_survives_a_second_crash_and_preserves_the_next_acknowledged_write
             .outcomes
             .iter()
             .map(|outcome| {
-                assert_eq!(outcome.generation, Some(3));
+                assert_eq!(outcome.generation, Some(2));
                 assert!(outcome.violations.is_empty(), "{name}: {outcome:?}");
                 let replay = outcome.replay.as_ref().map_err(|_| FixtureError)?;
                 assert_eq!(replay.values.get(&(1, 1)).map(|w| w.id), Some(6));
@@ -319,25 +314,11 @@ fn bad_order_has_specific_counterexamples() -> Result<(), FixtureError> {
             Some(RecoveryError::IncompleteManifest),
         ),
         (
-            UnsyncedCompactionOutput,
-            "compaction renamed, directory not synced",
-            Some(3),
-            CannotRecover,
-            Some(RecoveryError::WrongSealedLength(3)),
-        ),
-        (
             WriteBeforeRotationIsDurable,
             "wrote to new active before durable rotation",
             Some(1),
             AcknowledgedWriteLost(5),
             None,
-        ),
-        (
-            DeleteBeforeCompactionIsDurable,
-            "deleted obsolete segment before durable compaction",
-            Some(2),
-            CannotRecover,
-            Some(RecoveryError::MissingSegment(1)),
         ),
         (
             LogDefiniteRejection,

@@ -1,12 +1,9 @@
-mod compaction;
-
 use crate::{
     Config, Key, Rejection, Reservation, SharedValue, TenantId, Value, WriteError,
     disk::{self, Active, Directory},
     format::{self, Manifest, SEGMENT_HEADER, SegmentId, VerifiedRecord},
     map::{Recovered, Tenant},
 };
-use compaction::Compaction;
 use std::{
     collections::HashMap,
     io::{self, BufWriter, Write},
@@ -16,9 +13,8 @@ use std::{
             AtomicBool,
             Ordering::{Acquire, Relaxed, Release},
         },
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::Receiver,
     },
-    time::Duration,
 };
 
 pub(crate) type ReplyTo = Box<dyn FnOnce(Result<(), WriteError>) + Send>;
@@ -85,10 +81,7 @@ pub(crate) struct Writer {
     disk_bytes: u64,
     manifest: Manifest,
     active: Active,
-    // May run ahead of the manifest when an output is staged.
     last_id: SegmentId,
-    compaction: Option<Compaction>,
-    last_attempt: Option<SegmentId>,
 }
 
 impl Writer {
@@ -124,8 +117,6 @@ impl Writer {
             manifest,
             active,
             last_id,
-            compaction: None,
-            last_attempt: None,
         })
     }
 
@@ -136,20 +127,16 @@ impl Writer {
     pub(crate) fn run(mut self, rx: Receiver<Job>) {
         let mut pending = None;
         loop {
-            self.poll_compaction();
-            self.maybe_compact();
             let first = match pending.take() {
                 Some(job) => job,
-                None => match rx.recv_timeout(Duration::from_millis(10)) {
+                None => match rx.recv() {
                     Ok(job) => job,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(_) => break,
                 },
             };
             let batch = Batch::drain(first, &rx, &mut pending, &self.config);
             self.process(batch);
         }
-        self.finish_compaction();
     }
 
     fn receipt(&self, tx: ReplyTo, result: Result<(), WriteError>) {
@@ -273,11 +260,7 @@ impl Writer {
         let mut prior = HashMap::<&[u8], usize>::new();
         let mut new_keys = 0;
         let mut bytes = 0u64;
-        let available = self
-            .config
-            .disk
-            .saturating_sub(self.disk_bytes)
-            .saturating_sub(self.compaction.as_ref().map_or(0, |c| c.reserved));
+        let available = self.config.disk.saturating_sub(self.disk_bytes);
         let mut rotate = false;
         let decisions = tenant.look(|index| {
             batch

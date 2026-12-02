@@ -27,8 +27,6 @@ pub struct Config {
     pub(crate) disk: u64,
     pub(crate) batch: usize,
     pub(crate) segment: u64,
-    pub(crate) compaction_memory: usize,
-    pub(crate) reclaim: u64,
     pub(crate) timeout: Duration,
 }
 
@@ -90,8 +88,6 @@ impl Config {
             disk: opt!("--disk-budget-bytes", 8 << 30),
             batch: opt!("--batch-bytes", 4 << 20),
             segment: opt!("--segment-bytes", 64 << 20),
-            compaction_memory: opt!("--compaction-memory-bytes", 1 << 30),
-            reclaim: opt!("--compaction-min-reclaim-bytes", 256 << 20),
             timeout: Duration::from_millis(opt!("--io-timeout-ms", 5000)),
         };
         if let Some(name) = found.keys().next() {

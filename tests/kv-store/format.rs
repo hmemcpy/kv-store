@@ -16,11 +16,11 @@ fn short_payload_requires_intact_header() -> Result<(), Box<dyn std::error::Erro
     )?;
     let size = encoded.len() as u64 - 1;
     assert!(matches!(
-        read_record(&mut &encoded[..], size, MAX_VALUE)?,
+        read_record(&mut &encoded[..], size)?,
         Record::ShortTail
     ));
     encoded[8] ^= 1;
-    assert!(read_record(&mut &encoded[..], size, MAX_VALUE).is_err());
+    assert!(read_record(&mut &encoded[..], size).is_err());
     Ok(())
 }
 
@@ -40,7 +40,7 @@ fn v1_segment_and_record_layout() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut input = encoded.as_slice();
     read_segment_header(&mut input, id)?;
-    let Record::Verified(record) = read_record(&mut input, (RECORD_OVERHEAD + 6) as u64, 6)? else {
+    let Record::Verified(record) = read_record(&mut input, (RECORD_OVERHEAD + 6) as u64)? else {
         return Err(invalid("encoded record did not replay").into());
     };
     assert_eq!(record.encoded_len(), RECORD_OVERHEAD + 6);

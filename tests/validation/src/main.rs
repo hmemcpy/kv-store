@@ -28,8 +28,6 @@ const SCENARIOS: &[Scenario] = &[
     ("corruption-and-truncation", storage::corruption),
     ("historical-format-and-lowered-limits", storage::historical),
     ("rotation", storage::rotation),
-    ("compaction", storage::compaction),
-    ("compaction-memory-budget", storage::compaction_memory),
 ];
 
 struct Fixture<'a> {

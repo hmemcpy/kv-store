@@ -135,19 +135,20 @@ pub fn historical(binary: &Path) -> Result<()> {
     let old = b"legacy\0value\r\n";
     let len = write_segment(
         &f.data,
-        1,
+        8,
         1,
         &[
-            record(1, b"q", old)?,
+            record(1, b"q", b"sealed-old")?,
             record(1, b"long-key", b"v")?,
             record(2, b"q", b"other-tenant")?,
         ],
     )?;
-    write_segment(&f.data, 2, 1, &[])?;
+    write_segment(&f.data, 2, 1, &[record(1, b"q", old)?])?;
     write_segment(&f.data, 9, 1, &[record(1, b"q", b"unlisted")?])?;
+    fs::write(f.data.join("compaction.tmp"), b"incomplete output")?;
     let foreign = f.data.join("segment-foreign");
     fs::write(&foreign, b"foreign")?;
-    write_manifest(&f.data, 1, 2, &[(1, len)])?;
+    write_manifest(&f.data, 1, 2, &[(8, len)])?;
     let args = [
         "--max-key-bytes",
         "1",
@@ -158,6 +159,11 @@ pub fn historical(binary: &Path) -> Result<()> {
     ];
     let server = f.start(&args)?;
     let mut client = server.connect()?;
+    equal(
+        "unlisted temporary output removed",
+        f.data.join("compaction.tmp").exists(),
+        false,
+    )?;
     equal("historical oversized value", client.get(b"q")?, bulk(old))?;
     equal(
         "historical long key under lowered SET cap",
@@ -374,124 +380,6 @@ pub fn rotation(binary: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-const COMPACTION: &[&str] = &[
-    "--compaction-min-reclaim-bytes",
-    "1",
-    "--segment-bytes",
-    "4096",
-];
-
-fn compactable(f: &Fixture<'_>) -> Result<()> {
-    let mut records = (0..64)
-        .map(|i| record(1, b"hot", &[i; 60]))
-        .collect::<Result<Vec<_>>>()?;
-    records.push(record(1, b"keep", b"cold")?);
-    let first = write_segment(&f.data, 1, 1, &records[..32])?;
-    let second = write_segment(&f.data, 2, 1, &records[32..])?;
-    write_segment(&f.data, 3, 1, &[])?;
-    write_manifest(&f.data, 1, 3, &[(1, first), (2, second)])
-}
-
-fn wait_compacted(f: &Fixture<'_>, client: &mut Client) -> Result<()> {
-    let start = Instant::now();
-    while segment(&f.data, 1).exists() || segment(&f.data, 2).exists() {
-        equal(
-            "cold key readable during compaction",
-            client.get(b"keep")?,
-            bulk(b"cold"),
-        )?;
-        if start.elapsed() > Duration::from_secs(10) {
-            return Err("compaction did not retire its input".into());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    Ok(())
-}
-
-pub fn compaction(binary: &Path) -> Result<()> {
-    let f = Fixture::new(binary, "compaction")?;
-    compactable(&f)?;
-    let old_manifest = fs::read(f.data.join(MANIFEST))?;
-    let server = f.start(COMPACTION)?;
-    let mut client = server.connect()?;
-    equal(
-        "recovered latest sealed value",
-        client.get(b"hot")?,
-        bulk(&[63; 60]),
-    )?;
-    equal(
-        "active overwrite",
-        client.set(b"hot", b"active-new")?,
-        Reply::Ok,
-    )?;
-    wait_compacted(&f, &mut client)?;
-    equal(
-        "replacement manifest installed",
-        fs::read(f.data.join(MANIFEST))? != old_manifest,
-        true,
-    )?;
-    server.shutdown()?;
-    for restart in 0..2 {
-        let recovered = f.start(&[])?;
-        let mut check = recovered.connect()?;
-        equal(
-            "active overwrite beats compacted prefix",
-            check.get(b"hot")?,
-            bulk(b"active-new"),
-        )?;
-        equal("cold key retained", check.get(b"keep")?, bulk(b"cold"))?;
-        if restart == 0 {
-            equal(
-                "post-compaction append",
-                check.set(b"post", b"restart")?,
-                Reply::Ok,
-            )?;
-        } else {
-            equal(
-                "later append survived",
-                check.get(b"post")?,
-                bulk(b"restart"),
-            )?;
-        }
-        recovered.shutdown()?;
-    }
-    Ok(())
-}
-
-pub fn compaction_memory(binary: &Path) -> Result<()> {
-    let f = Fixture::new(binary, "compaction-memory")?;
-    compactable(&f)?;
-    let old = fs::read(f.data.join(MANIFEST))?;
-    let mut small = COMPACTION.to_vec();
-    small.extend(["--compaction-memory-bytes", "1"]);
-    let server = f.start(&small)?;
-    equal(
-        "writes continue without compaction memory",
-        server.connect()?.set(b"trigger", b"check")?,
-        Reply::Ok,
-    )?;
-    server.shutdown()?;
-    equal(
-        "unaffordable compaction not installed",
-        fs::read(f.data.join(MANIFEST))?,
-        old,
-    )?;
-    equal(
-        "old input retained",
-        segment(&f.data, 1).exists() && segment(&f.data, 2).exists(),
-        true,
-    )?;
-    let server = f.start(COMPACTION)?;
-    let mut client = server.connect()?;
-    wait_compacted(&f, &mut client)?;
-    equal(
-        "active value retained",
-        client.get(b"trigger")?,
-        bulk(b"check"),
-    )?;
-    server.shutdown()
 }
 
 #[cfg(test)]

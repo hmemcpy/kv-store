@@ -82,9 +82,6 @@ fn crc(parts: &[&[u8]]) -> u32 {
 pub(crate) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-pub(crate) fn exhausted(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::OutOfMemory, message)
-}
 
 fn field<const N: usize>(bytes: &[u8], offset: usize) -> io::Result<[u8; N]> {
     bytes
@@ -234,11 +231,7 @@ pub(crate) fn byte_buffer(len: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn read_record(
-    input: &mut impl Read,
-    remaining: u64,
-    scratch_budget: usize,
-) -> io::Result<Record> {
+pub(crate) fn read_record(input: &mut impl Read, remaining: u64) -> io::Result<Record> {
     if remaining < RECORD_HEADER as u64 {
         return Ok(Record::ShortTail);
     }
@@ -257,9 +250,6 @@ pub(crate) fn read_record(
     let encoded = RECORD_OVERHEAD + kl + vl;
     if remaining < encoded as u64 {
         return Ok(Record::ShortTail);
-    }
-    if kl + vl > scratch_budget {
-        return Err(exhausted("compaction record scratch exceeds budget"));
     }
     let mut key = byte_buffer(kl)?;
     let mut value = byte_buffer(vl)?;
