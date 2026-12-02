@@ -192,10 +192,7 @@ fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result
         };
         let socket = wire.get_mut();
         socket.reset(timeout)?;
-        let start = Instant::now();
-        let result = send(socket, &reply);
-        store.record_socket_output(start);
-        result?;
+        send(socket, &reply)?;
         if close {
             break;
         }

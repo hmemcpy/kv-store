@@ -2,6 +2,14 @@
 
 > This Q&A preserves the implementation and measurement findings before cleanup. Experimental sources and drivers remain at [8680a87](https://github.com/hmemcpy/kv-store/commit/8680a87e253833354852798b693e5565fdb6b9a9); they are no longer in the workspace. Current tests and the coverage lost with fault hooks are documented in [validation.md](validation.md). Historical timings are not fresh measurements of the cleaned code.
 
+## Q: What did you simplify for the interview walkthrough?
+
+**A:** I removed measurement counters, timers, and the metrics exporter, plus the separate writer driver wrapper. The remaining code still enforces byte budgets, quotas, deadlines, and disk headroom. `Engine`, `Store`, `Writer`, and `Directory` are the main reading route; configuration and compaction details sit in private modules. Tokio remains an optional transport, outside the default build and walkthrough but inside the full correctness checks.
+
+**Follow-up: Did you weaken the durability promise to reduce the code?** No. The writer still appends, syncs, publishes, and then replies. Recovery still validates checksums and sealed lengths, syncs recovered bytes, and repairs only an incomplete active tail. Compaction still installs a durable manifest before deleting old segments. Tests cover these rules within the limits documented in [validation.md](validation.md).
+
+**Follow-up: Why keep configuration overrides?** They let ordinary server binaries exercise exact resource boundaries and historical data under lower limits. Defaults live in one module. Removing benchmark instrumentation does not require removing safety tests or hardcoding every setting.
+
 ## Q: Did the design survive implementation?
 
 **A:** Mostly. The experiments support keeping one batching writer, independent reads, bounded memory, sync before publication and acknowledgement, checksummed logs, and online compaction. But they do not show that this design wins every workload. A mutex writer was faster with one client; checksumming was expensive for large records; Tokio mainly saved threads. We also found a missing recovery sync and a startup deadline that was too short for large logs. The original limits remain starting defaults, not proven optimal settings.

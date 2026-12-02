@@ -1,15 +1,8 @@
-use crate::{
-    Key, Rejection, SharedValue, TenantId, Value,
-    support::{Metrics, Reservation, elapsed},
-};
+use crate::{Key, Rejection, Reservation, SharedValue, TenantId, Value};
 use std::{
     collections::HashMap,
     io,
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
-    time::Instant,
+    sync::{Arc, RwLock, atomic::AtomicUsize},
 };
 
 #[derive(Default)]
@@ -61,25 +54,16 @@ impl Tenant {
         &self,
         key: &Key,
         reservation: &mut Reservation,
-        metrics: &Metrics,
     ) -> Result<Option<SharedValue>, Rejection> {
-        let start = Instant::now();
         let index = self
             .index
             .read()
             .map_err(|_| Rejection::WritesUnavailable)?;
-        metrics.get_lock_wait_ns.fetch_add(elapsed(start), Relaxed);
-        let hold = Instant::now();
-        let result = (|| {
-            let Some(value) = index.get(key.as_bytes()) else {
-                return Ok(None);
-            };
-            reservation.add(value.as_bytes().len())?;
-            reservation.mark_read();
-            Ok(Some(value.clone()))
-        })();
-        metrics.get_lock_hold_ns.fetch_add(elapsed(hold), Relaxed);
-        result
+        let Some(value) = index.get(key.as_bytes()) else {
+            return Ok(None);
+        };
+        reservation.add(value.as_bytes().len())?;
+        Ok(Some(value.clone()))
     }
 
     pub(crate) fn look<R>(
@@ -95,39 +79,20 @@ impl Tenant {
 
     pub(crate) fn write<R>(
         &self,
-        metrics: &Metrics,
         f: impl FnOnce(&mut HashMap<Key, SharedValue>) -> R,
     ) -> Result<R, Rejection> {
-        let start = Instant::now();
         let mut index = self
             .index
             .write()
             .map_err(|_| Rejection::WritesUnavailable)?;
-        metrics
-            .map_write_lock_wait_ns
-            .fetch_add(elapsed(start), Relaxed);
-        let hold = Instant::now();
-        let result = f(&mut index);
-        metrics
-            .map_write_lock_hold_ns
-            .fetch_add(elapsed(hold), Relaxed);
-        Ok(result)
+        Ok(f(&mut index))
     }
 
-    pub(crate) fn reserve(&self, count: usize, metrics: &Metrics) -> Result<(), Rejection> {
-        self.write(metrics, |index| {
-            let before = index.capacity();
+    pub(crate) fn reserve(&self, count: usize) -> Result<(), Rejection> {
+        self.write(|index| {
             index
                 .try_reserve(count)
-                .map_err(|_| Rejection::QuotaExceeded)?;
-            let growth = index.capacity() - before;
-            if growth != 0 {
-                metrics.hash_capacity_growth_count.fetch_add(1, Relaxed);
-                metrics
-                    .hash_capacity_added_slots
-                    .fetch_add(growth as u64, Relaxed);
-            }
-            Ok(())
+                .map_err(|_| Rejection::QuotaExceeded)
         })?
     }
 }

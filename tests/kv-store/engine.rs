@@ -137,8 +137,6 @@ fn decoders_share_the_byte_budget_and_release_incomplete_uploads() -> Result<()>
 #[test]
 fn shutdown_drains_accepted_writes_with_bounded_batches() -> Result<()> {
     let data = DataDir::new()?;
-    let output = DataDir::new()?;
-    let metrics = output.0.join("metrics.json");
     let engine = Engine::start(config(
         &data.0,
         &[
@@ -148,8 +146,10 @@ fn shutdown_drains_accepted_writes_with_bounded_batches() -> Result<()> {
             "39",
             "--batch-bytes",
             "64",
-            "--metrics-file",
-            metrics.to_str().ok_or("metrics path is not UTF-8")?,
+            // A v1 segment header is 24 bytes. This target forces each batch
+            // into its own segment, exposing the cap without telemetry.
+            "--segment-bytes",
+            "24",
         ],
     )?)?;
     let store = engine.store();
@@ -176,15 +176,14 @@ fn shutdown_drains_accepted_writes_with_bounded_batches() -> Result<()> {
         rx.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
     ));
-    let metrics = fs::read_to_string(metrics)?;
-    let largest_batch = metrics.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("\"max_batch_bytes\": ")?
-            .strip_suffix(',')?
-            .parse::<u64>()
-            .ok()
-    });
-    assert_eq!(largest_batch, Some(64));
+    let mut largest_segment = 0;
+    for entry in fs::read_dir(&data.0)? {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|ext| ext == "aof") {
+            largest_segment = largest_segment.max(entry.metadata()?.len());
+        }
+    }
+    assert_eq!(largest_segment, 24 + 64);
     let mut reservation = store.reserve();
     reservation.add(1)?;
     assert_eq!(

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
-//! Blocking RESP2 GET/SET client, shared by applications, validation and benchmarks.
+//! Blocking RESP2 GET/SET client, shared by applications and validation.
 //!
 //! `set` and `get` wait for a reply. Server refusals are `Reply::Error`;
 //! transport and framing failures are `io::Error`. A lost SET reply does not
@@ -95,8 +95,8 @@ impl Client {
         self.reader.get_ref().shutdown(Shutdown::Both)
     }
 
-    /// Wait for a wire byte (or EOF) without consuming anything. Useful when a
-    /// server hook is paused: a timeout must not eat part of a reply frame.
+    /// Wait for a wire byte (or EOF) without consuming anything. A probe timeout
+    /// leaves the stream usable, unlike a timeout partway through a reply.
     pub fn peek(&mut self, timeout: Duration) -> io::Result<Option<u8>> {
         self.check_open()?;
         self.reader.get_ref().set_read_timeout(Some(timeout))?;

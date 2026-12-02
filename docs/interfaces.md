@@ -12,7 +12,7 @@ Numeric options for limits: `--max-connections`, `--max-key-bytes`, `--max-value
 
 For orderly shutdown, accept a line `shutdown` on stdin. EOF alone does not stop serving. Shutdown stops admission, wakes or times out blocked connections, drains accepted writes, and joins workers. Process kill is a separate test.
 
-Optional `--metrics-file PATH` writes JSON on orderly shutdown. It must be outside the data directory. Counters cover operations, rejections, syncs, append time, publication time, queue wait, map locks, socket output, current/peak in-flight bytes, batch records/bytes, disk bytes, and compaction. These measurements are not latency distributions or physical device-I/O counts.
+`--metrics-file` is retired, along with benchmark counters and timers. Both servers reject it as an unknown option. Admission byte accounting and all limits remain; they are correctness state, not optional measurements.
 
 ## Validation
 

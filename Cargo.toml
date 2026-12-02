@@ -6,6 +6,7 @@ members = [
     "tests/validation",
     "tests/persistence-model",
 ]
+default-members = ["crates/kv-store", "crates/client"]
 resolver = "2"
 
 [workspace.package]

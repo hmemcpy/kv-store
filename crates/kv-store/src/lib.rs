@@ -8,20 +8,22 @@
 #[path = "../../../tests/kv-store/doctests.rs"]
 mod tests;
 
+mod budget;
+mod config;
 mod disk;
 mod engine;
 mod format;
 mod map;
 mod resp;
 mod server;
-mod support;
 mod writer;
 
+pub use budget::Reservation;
+pub use config::{Config, WireLimits};
 pub use engine::{Engine, ReadLease, Store};
 pub use resp::{DecodeError, Decoder, Reply};
 pub use server::run;
 use std::{fmt, sync::Arc};
-pub use support::{Config, Reservation, WireLimits};
 
 pub(crate) const MAX_KEY: usize = 1 << 20;
 pub(crate) const MAX_VALUE: usize = 64 << 20;

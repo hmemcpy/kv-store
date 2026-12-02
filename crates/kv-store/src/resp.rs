@@ -1,5 +1,5 @@
 use crate::{
-    Command, Key, ReadLease, Rejection, Reservation, Store, Value, WireLimits, WriteError, format,
+    Command, Key, ReadLease, Rejection, Reservation, Value, WireLimits, WriteError, format,
 };
 use std::borrow::Cow;
 
@@ -29,7 +29,6 @@ impl std::error::Error for DecodeError {}
 /// `read_target` and reports bytes received with `advance`. It may buffer
 /// bytes outside the decoder using a small fixed-capacity transport buffer.
 pub struct Decoder {
-    store: Store,
     reservation: Reservation,
     limits: WireLimits,
     remaining: usize,
@@ -110,10 +109,9 @@ impl Header {
 }
 
 impl Decoder {
-    pub(crate) fn new(store: Store, limits: WireLimits) -> Self {
+    pub(crate) fn new(reservation: Reservation, limits: WireLimits) -> Self {
         Self {
-            reservation: store.reserve(),
-            store,
+            reservation,
             limits,
             remaining: limits.request,
             state: State::Header(Header::new(b'*')),
@@ -139,7 +137,6 @@ impl Decoder {
         }
         self.started = true;
         self.accept(read)
-            .inspect_err(|error| self.store.record_transport_rejection(error.reason))
     }
 
     pub fn into_reservation(self) -> Reservation {
@@ -153,8 +150,6 @@ impl Decoder {
             return None;
         }
         self.state = State::Done;
-        self.store
-            .record_transport_rejection(Rejection::InvalidRequest);
         Some(Rejection::InvalidRequest.into())
     }
 

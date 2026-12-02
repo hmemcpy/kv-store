@@ -8,7 +8,7 @@ cargo test --locked --workspace --all-features
 cargo build --locked -p kv-store -p kv-tokio-server -p kv-client --bins
 for binary in kv-server kv-tokio-server; do
   cargo run --locked -p kv-validation --bin kv-validate -- --server "$PWD/target/debug/$binary"
-  for option in --experiment --control-dir; do
+  for option in --experiment --control-dir --metrics-file; do
     if output=$("target/debug/$binary" --data-dir unused-data-dir "$option" unused 2>&1); then
       echo "$binary unexpectedly accepted $option" >&2
       exit 1

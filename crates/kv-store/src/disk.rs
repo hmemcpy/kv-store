@@ -165,20 +165,6 @@ impl Directory {
         fs::remove_file(self.path.join(segment_name(sealed.id)))
     }
 
-    pub(crate) fn segment_bytes(&self) -> io::Result<u64> {
-        let mut bytes = 0u64;
-        for entry in fs::read_dir(&self.path)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name == COMPACTION_TEMP || name.to_str().and_then(segment_id).is_some() {
-                bytes = bytes
-                    .checked_add(entry.metadata()?.len())
-                    .ok_or_else(|| format::invalid("log byte count overflow"))?;
-            }
-        }
-        Ok(bytes)
-    }
-
     fn read_manifest(&self) -> io::Result<Option<Manifest>> {
         let path = self.path.join(MANIFEST_NAME);
         let file = match fs::symlink_metadata(&path) {
