@@ -8,6 +8,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+kv-persistence-model = { path = "../persistence-model" }
+
 [[bin]]
 name = "kv-validate"
 path = "src/main.rs"
