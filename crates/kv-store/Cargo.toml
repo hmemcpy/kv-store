@@ -1,0 +1,16 @@
+[package]
+name = "kv-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+fault-injection = []
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "kv-server"
+path = "src/main.rs"
