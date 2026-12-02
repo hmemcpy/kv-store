@@ -1,6 +1,6 @@
 # kv-store
 
-A small durable Rust key-value store with a separate read path, an append-only log, and online compaction. This is an implementation of the specification in [docs/design.md](docs/design.md).
+A small durable Rust key-value store with a separate read path, an append-only log, and online compaction. Start with the [server architecture walkthrough](docs/architecture.md), which maps the original assignment PDF to our choices and implementation. The [detailed design proposal](docs/design.md) preserves the earlier reasoning.
 
 The main path is the blocking server and client/console. `cargo build` builds only those two packages. Only operational code lives in `crates/`; maintained tests, the subprocess validator, and the independent persistence model live in root `tests/`.
 
@@ -18,16 +18,9 @@ The dataset fits in RAM. Authentication, distribution, replication, and huge str
 
 ## Interview reading route
 
-Start with the types and follow one SET and one GET. Implementation helpers are private; no trait layer is needed for a single storage implementation.
+Use the [architecture walkthrough](docs/architecture.md) as the presentation: promise, owners, one SET, one GET, errors, recovery, compaction, and limits. It includes source stops, alternatives, PDF quotes, and a requirements-to-evidence table. Implementation helpers stay private; no trait layer is needed for a single storage implementation.
 
-1. [Domain types](crates/kv-store/src/lib.rs): immutable `Key` and `Value`, `Command`, and the difference between rejection and an unknown write outcome.
-2. [Engine and Store](crates/kv-store/src/engine.rs): `Engine` owns recovery and the writer's lifetime; connection workers clone a `Store` handle. `try_set` only admits work; its callback reports completion. `get` returns a `ReadLease` that keeps bytes charged until the reply is released.
-3. [Writer](crates/kv-store/src/writer.rs): one bounded queue and one writer. Follow `run`, then `process`: plan, append, sync, publish, reply. No map lock is held during disk I/O.
-4. [Tenant map](crates/kv-store/src/map.rs) and [byte reservations](crates/kv-store/src/budget.rs): short map locks, shared immutable values, and a shared byte budget for uploads, queued writes, and read replies.
-5. [Directory](crates/kv-store/src/disk.rs): ownership lock, manifest installation, and recovery. [Format parsing](crates/kv-store/src/format.rs) and [compaction](crates/kv-store/src/writer/compaction.rs) are the deeper details. Compaction builds a separate file; the writer still owns installing it and deleting old files.
-6. [Blocking transport](crates/kv-store/src/server.rs): one worker per connection, one command at a time, bounded socket waits. It uses the [shared decoder](crates/kv-store/src/resp.rs), then calls `Store`.
-
-[Config](crates/kv-store/src/config.rs) keeps defaults and validation in one place. The [limits table](docs/storage-format.md#serving-limits-and-disk-space) documents the knobs. Overrides remain for real boundary tests and operating the store; they do not enable weaker storage policies. Fixed internal choices include 4 KiB connection buffers, a 64 KiB append buffer, a 10 ms idle compaction poll, and a 2 ms listener/shutdown poll. Compaction uses an 8 KiB I/O buffer and a conservative 256-byte per-entry allowance; none of these is a measured universal optimum or an exact RSS bound.
+Keep [expectations vs reality](docs/expectations-vs-reality.md) for interview follow-up questions and [validation coverage](docs/validation.md) for the limits of our evidence. The demo below uses only the blocking server.
 
 ## Build and validate
 

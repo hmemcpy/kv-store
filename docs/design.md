@@ -1,5 +1,7 @@
 # A small, durable key-value store
 
+**Historical design proposal, not the assignment PDF.** Start with the [current architecture walkthrough](architecture.md) for the presentation and the mapping to the PDF's requirements. This document preserves the original choices and experiment plan; benchmark drivers and fault hooks have since been retired. Use [current validation coverage](validation.md) and [expectations vs reality](expectations-vs-reality.md) for what was implemented and measured, including gaps.
+
 ## Scope and assumptions
 
 This is an interview design for a single-node store exposing GET and SET. The goal is a small implementation whose concurrency and recovery rules I can explain and test. Performance matters within those guarantees.
