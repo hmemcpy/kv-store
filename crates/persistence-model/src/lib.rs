@@ -1,2 +1,9 @@
 #![forbid(unsafe_code)]
-//! Stable-storage model and operation-history validation. Implementation is in progress.
+//! Independent checks for storage ordering and single-key operation histories.
+
+mod history;
+pub mod persistence;
+
+pub use history::{
+    Call, HistoryError, MAX_HISTORY_OPERATIONS, Operation, SetOutcome, check_history,
+};
