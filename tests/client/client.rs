@@ -12,7 +12,7 @@ fn loopback_client_preserves_binary_and_pipelined_replies() -> io::Result<()> {
     peer.set_write_timeout(Some(Duration::from_secs(1)))?;
     let command = Command::Set(b"\0\xff".to_vec(), b"a\r\nb".to_vec());
     let expected = b"*3\r\n$3\r\nSET\r\n$2\r\n\0\xff\r\n$4\r\na\r\nb\r\n";
-    client.send(&command.encode())?;
+    client.send(&command.encode()?)?;
     let mut bytes = [0; 31];
     peer.read_exact(&mut bytes[..expected.len()])?;
     assert_eq!(&bytes[..expected.len()], expected);

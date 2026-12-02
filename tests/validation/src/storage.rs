@@ -201,8 +201,8 @@ pub fn slow_reader(binary: &Path) -> Result<()> {
     )?;
     slow.send(
         &[
-            get(b"big").encode(),
-            set(b"pipelined", b"must-not-execute").encode(),
+            get(b"big").encode()?,
+            set(b"pipelined", b"must-not-execute").encode()?,
         ]
         .concat(),
     )?;

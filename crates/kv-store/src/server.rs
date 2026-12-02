@@ -189,7 +189,7 @@ fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result
         };
         let socket = wire.get_mut();
         socket.reset(timeout)?;
-        send(socket, &reply)?;
+        send(socket, reply)?;
         if close {
             break;
         }
@@ -197,13 +197,9 @@ fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result
     Ok(())
 }
 
-fn send(out: &mut impl Write, reply: &Reply) -> io::Result<()> {
-    out.write_all(&reply.header())?;
-    if let Some(bytes) = reply.body() {
-        out.write_all(bytes)?;
-        out.write_all(b"\r\n")?;
-    }
-    Ok(())
+fn send(out: &mut impl Write, mut reply: Reply) -> io::Result<()> {
+    let frame = reply.encode()?;
+    out.write_all(&frame)
 }
 
 struct Socket {

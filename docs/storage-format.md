@@ -32,11 +32,13 @@ The default bind address is `127.0.0.1:0` and the default tenant is 1. Run with 
 | --- | ---: |
 | Connections and queued SETs | 128 each |
 | Key, value, and entire request | 1 KiB, 1 MiB, and 1 MiB + 2 KiB |
-| Header and argument count | 64 bytes including marker and CRLF; 8 arguments |
-| In-flight bytes | 64 MiB, including bytes held for in-progress requests and by read replies |
+| Header and argument count | Fixed at 64 bytes including marker and CRLF; 8 arguments |
+| In-flight bytes | 64 MiB, including request frames, decoded payload copies, retained read values, and encoded replies |
 | Tenant and node logical quotas | 512 MiB each, charged for keys and current values |
 | Batch cap | 4 MiB |
 | Socket I/O timeout | 5 seconds |
+
+The request limit includes all RESP framing. A request frame and its decoded copies coexist during admission; a read value and its encoded reply coexist during sending. Allow roughly twice the largest payload plus framing in the in-flight budget. A 64 MiB value needs more than 128 MiB to send. Headers and argument counts are constants in the [shared codec](../crates/protocol/src/lib.rs); other limits use server options.
 
 Every successful SET consumes log space, including same-size or shrinking overwrites. There is no application limit on log size. Filesystem capacity and file-size limits can cause append or sync failure, which reports an uncertain outcome and disables later writes. GET remains available from the published map; restarting does not reclaim obsolete records. Compaction and rollover are [deliberately omitted extensions](architecture.md#7-compaction).
 

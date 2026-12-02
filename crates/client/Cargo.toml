@@ -22,5 +22,6 @@ name = "cli"
 path = "../../tests/client/cli.rs"
 
 [dependencies]
+kv-protocol = { path = "../protocol" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

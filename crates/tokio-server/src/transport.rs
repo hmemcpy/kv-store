@@ -189,7 +189,7 @@ async fn connection(
         };
 
         let end = deadline_after(Instant::now(), io_timeout)?;
-        timeout_at(end, send(wire.get_mut(), &reply))
+        timeout_at(end, send(wire.get_mut(), reply))
             .await
             .map_err(|_| io::ErrorKind::TimedOut)??;
         if close {
@@ -205,11 +205,7 @@ fn deadline_after(start: Instant, limit: Duration) -> io::Result<Instant> {
         .ok_or_else(|| io::Error::other("deadline overflow"))
 }
 
-async fn send(socket: &mut TcpStream, reply: &Reply) -> io::Result<()> {
-    socket.write_all(&reply.header()).await?;
-    if let Some(bytes) = reply.body() {
-        socket.write_all(bytes).await?;
-        socket.write_all(b"\r\n").await?;
-    }
-    Ok(())
+async fn send(socket: &mut TcpStream, mut reply: Reply) -> io::Result<()> {
+    let frame = reply.encode()?;
+    socket.write_all(&frame).await
 }

@@ -31,12 +31,6 @@ pub struct Config {
     /// Maximum bytes in one encoded request
     #[arg(long = "max-request-bytes", default_value_t = (1 << 20) + 2048)]
     pub(crate) request: usize,
-    /// Maximum bytes in one protocol header
-    #[arg(long = "max-header-bytes", default_value_t = 64)]
-    pub(crate) header: usize,
-    /// Maximum arguments in one request
-    #[arg(long = "max-arguments", default_value_t = 8)]
-    pub(crate) arguments: usize,
     /// Maximum SETs waiting for the writer
     #[arg(long = "queue-capacity", default_value_t = 128)]
     pub(crate) queue: usize,
@@ -79,8 +73,6 @@ impl Config {
         if self.connections == 0
             || self.queue == 0
             || self.request < 4
-            || self.header < 4
-            || self.arguments == 0
             || self.inflight == 0
             || self.timeout.is_zero()
             || Instant::now().checked_add(self.timeout).is_none()
@@ -93,7 +85,9 @@ impl Config {
             < RECORD_OVERHEAD
                 + (self.key + self.value)
                     .min(self.request.saturating_sub(25))
-                    .min(usize::try_from(self.inflight.saturating_sub(3)).unwrap_or(usize::MAX))
+                    .min(
+                        usize::try_from(self.inflight.saturating_sub(25) / 2).unwrap_or(usize::MAX),
+                    )
         {
             return Err(bad_arg(
                 "--batch-bytes must fit one maximum legal SET record",
@@ -116,8 +110,6 @@ impl Config {
             key: self.key,
             value: self.value,
             request: self.request,
-            header: self.header,
-            arguments: self.arguments,
         }
     }
 }
@@ -127,6 +119,4 @@ pub struct WireLimits {
     pub key: usize,
     pub value: usize,
     pub request: usize,
-    pub header: usize,
-    pub arguments: usize,
 }

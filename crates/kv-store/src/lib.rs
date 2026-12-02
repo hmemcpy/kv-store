@@ -11,19 +11,19 @@ mod disk;
 mod engine;
 mod format;
 mod map;
-mod resp;
 mod server;
+mod wire;
 mod writer;
 
 pub use budget::Reservation;
 pub use config::{Config, WireLimits};
 pub use engine::{Engine, ReadLease, Store};
-pub use resp::{DecodeError, Decoder, Reply};
 pub use server::run;
 use std::{fmt, sync::Arc};
+pub use wire::{DecodeError, Decoder, Reply};
 
 pub(crate) const MAX_KEY: usize = 1 << 20;
-pub(crate) const MAX_VALUE: usize = 64 << 20;
+pub(crate) const MAX_VALUE: usize = kv_protocol::MAX_VALUE_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(Box<[u8]>);

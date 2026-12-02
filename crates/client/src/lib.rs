@@ -8,11 +8,10 @@
 //! After a send/read failure, discard this connection and explicitly reconnect.
 //! Bulk replies are limited to the server's 64 MiB hard value limit.
 
+use kv_protocol::{FrameReader, MAX_REPLY_BYTES, Request, Response, encode};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
-
-const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -28,22 +27,12 @@ pub enum Command {
 }
 
 impl Command {
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
         match self {
-            Self::Get(key) => encode(&[b"GET", key]),
-            Self::Set(key, value) => encode(&[b"SET", key, value]),
+            Self::Get(key) => encode(&Request::Get(key)),
+            Self::Set(key, value) => encode(&Request::Set(key, value)),
         }
     }
-}
-
-fn encode(parts: &[&[u8]]) -> Vec<u8> {
-    let mut frame = format!("*{}\r\n", parts.len()).into_bytes();
-    for part in parts {
-        frame.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
-        frame.extend_from_slice(part);
-        frame.extend_from_slice(b"\r\n");
-    }
-    frame
 }
 
 /// One blocking connection. Exclusive access preserves request/reply order.
@@ -104,20 +93,20 @@ impl Client {
     }
 
     pub fn request(&mut self, command: &Command) -> io::Result<Reply> {
-        self.send(&command.encode())?;
+        self.send(&command.encode()?)?;
         self.read_reply()
     }
 
     /// GET returns `Bulk(None)` for missing, distinct from `Bulk(Some(vec![]))`.
     pub fn get(&mut self, key: &[u8]) -> io::Result<Reply> {
-        self.send(&encode(&[b"GET", key]))?;
+        self.send(&encode(&Request::Get(key))?)?;
         self.read_reply()
     }
 
     /// Wait for SET's reply. Check for `Reply::Ok`, not just `io::Result::Ok`:
     /// server refusals and OUTCOME_UNKNOWN are returned as `Reply::Error`.
     pub fn set(&mut self, key: &[u8], value: &[u8]) -> io::Result<Reply> {
-        self.send(&encode(&[b"SET", key, value]))?;
+        self.send(&encode(&Request::Set(key, value))?)?;
         self.read_reply()
     }
 
@@ -147,66 +136,43 @@ impl Client {
 
     fn receive_reply(&mut self) -> io::Result<Reply> {
         let deadline = deadline(self.timeout)?;
-        let mut line = Vec::new();
+        let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
+        let mut reader = FrameReader::new(false, MAX_REPLY_BYTES);
         loop {
-            self.reader
-                .get_ref()
-                .set_read_timeout(Some(time_left(deadline)?))?;
-            let buffer = match self.reader.fill_buf() {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            if buffer.is_empty() {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            let newline = buffer.iter().position(|byte| *byte == b'\n');
-            let count = newline.map_or(buffer.len(), |i| i + 1);
-            if line.len() + count > 4096 {
-                return Err(invalid_reply());
-            }
-            line.extend_from_slice(&buffer[..count]);
-            self.reader.consume(count);
-            if newline.is_some() {
+            let bytes = reader.read_target();
+            let len = bytes.len();
+            self.read_exact_until(bytes, deadline)?;
+            if reader.advance(len, |_| Ok(())).map_err(invalid)? {
                 break;
             }
         }
-        match line.strip_suffix(b"\r\n").ok_or_else(invalid_reply)? {
-            b"+OK" => Ok(Reply::Ok),
-            b"$-1" => Ok(Reply::Bulk(None)),
-            [b'-', rest @ ..] if rest == b"ERR" || rest.starts_with(b"ERR ") => Ok(Reply::Error(
-                std::str::from_utf8(rest)
-                    .map_err(|_| invalid_reply())?
-                    .to_owned(),
-            )),
-            [b'$', digits @ ..] if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => {
-                let len = std::str::from_utf8(digits)
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|len| *len <= MAX_REPLY_BYTES)
-                    .ok_or_else(invalid_reply)?;
-                let mut payload = vec![0; len + 2];
-                let mut read = 0;
-                while read < payload.len() {
-                    self.reader
-                        .get_ref()
-                        .set_read_timeout(Some(time_left(deadline)?))?;
-                    let count = match self.reader.read(&mut payload[read..]) {
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        result => result?,
-                    };
-                    if count == 0 {
-                        return Err(io::ErrorKind::UnexpectedEof.into());
-                    }
-                    read += count;
-                }
-                if !payload.ends_with(b"\r\n") {
-                    return Err(invalid_reply());
-                }
-                payload.truncate(len);
-                Ok(Reply::Bulk(Some(payload)))
+        match reader.decode().map_err(invalid)? {
+            Response::Ok => Ok(Reply::Ok),
+            Response::Value(None) => Ok(Reply::Bulk(None)),
+            Response::Value(Some(value)) => {
+                let mut owned = kv_protocol::buffer(value.len())?;
+                owned.copy_from_slice(value);
+                Ok(Reply::Bulk(Some(owned)))
             }
-            _ => Err(invalid_reply()),
+            Response::Error(error) => Ok(Reply::Error(error.to_owned())),
         }
+    }
+
+    fn read_exact_until(&mut self, mut bytes: &mut [u8], deadline: Instant) -> io::Result<()> {
+        while !bytes.is_empty() {
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(time_left(deadline)?))?;
+            let count = match self.reader.read(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            bytes = &mut bytes[count..];
+        }
+        Ok(())
     }
 }
 
@@ -227,8 +193,4 @@ fn time_left(deadline: Instant) -> io::Result<Duration> {
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
         .ok_or_else(|| io::ErrorKind::TimedOut.into())
-}
-
-fn invalid_reply() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid RESP2 reply")
 }

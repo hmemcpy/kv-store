@@ -133,15 +133,15 @@ fn decoders_share_the_byte_budget_and_release_incomplete_uploads() -> Result<()>
     let engine = Engine::start(config(&data.0, &["--inflight-bytes", "64"])?)?;
     let store = engine.store();
     let mut held = store.decoder();
-    for &byte in b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$60\r\n" {
+    for &byte in b"*1\r\n$53\r\n" {
         held.read_target()[0] = byte;
         assert!(held.advance(1)?.is_none());
     }
-    assert_eq!(held.read_target().len(), 60);
+    assert_eq!(held.read_target().len(), 55);
     assert_eq!(store.reserve().add(1), Err(Rejection::Busy));
     let mut other = store.decoder();
     let mut failure = None;
-    for &byte in b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n" {
+    for &byte in b"*1\r\n" {
         other.read_target()[0] = byte;
         match other.advance(1) {
             Ok(None) => {}
@@ -158,6 +158,34 @@ fn decoders_share_the_byte_budget_and_release_incomplete_uploads() -> Result<()>
     drop((held, other));
     store.reserve().add(64)?;
     assert!(store.get(&Key::new(b"a".to_vec())?)?.is_none());
+
+    let frame = kv_protocol::encode(&kv_protocol::Request::Set(b"a", &[b'x'; 18]))?;
+    for end in 0..=frame.len() {
+        let mut decoder = store.decoder();
+        let mut command = None;
+        for (offset, &byte) in frame[..end].iter().enumerate() {
+            decoder.read_target()[0] = byte;
+            command = decoder.advance(1)?;
+            assert_eq!(command.is_some(), offset + 1 == frame.len());
+        }
+        assert_eq!(decoder.eof().is_some(), end > 0 && end < frame.len());
+        if end == frame.len() {
+            assert_eq!(
+                command,
+                Some(kv_store::Command::Set {
+                    key: Key::new(b"a".to_vec())?,
+                    value: Value::new(vec![b'x'; 18])?,
+                })
+            );
+            assert_eq!(store.reserve().add(1), Err(Rejection::Busy));
+            let reservation = decoder.into_reservation();
+            let mut spare = store.reserve();
+            spare.add(45)?;
+            assert_eq!(spare.add(1), Err(Rejection::Busy));
+            drop((command, reservation, spare));
+        }
+    }
+    store.reserve().add(64)?;
     engine.stop()?;
     Ok(())
 }

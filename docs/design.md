@@ -46,13 +46,13 @@ A complete, bounded command with the wrong name or argument count receives `INVA
 
 All crates forbid unsafe code. Workspace lints deny production `unwrap()` and `expect()`. Tests allow `unwrap()` where explicitly scoped. The writer checks I/O results before calling the completion callback with success.
 
-**Implementation:** [domain and error types](../crates/kv-store/src/lib.rs), [decoder and replies](../crates/kv-store/src/resp.rs), [record parser](../crates/kv-store/src/format.rs), [workspace lints](../Cargo.toml).
+**Implementation:** [domain and error types](../crates/kv-store/src/lib.rs), [shared RESP codec](../crates/protocol/src/lib.rs), [decoder and replies](../crates/kv-store/src/wire.rs), [record parser](../crates/kv-store/src/format.rs), [workspace lints](../Cargo.toml).
 
 ## Memory limits and batching
 
-The decoder reserves body bytes before allocating and reading them. The queue bounds waiting SET count; the shared in-flight budget bounds charged request and response bytes. Both limits matter because requests vary in size.
+The reader checks lengths and reserves frame-buffer growth before allocating and reading payloads. It rejects nested arrays and caps headers and argument counts before Serde deserialization. Decoded fields borrow bytes from the frame. The server then checks field limits and reserves owned key/value copies before constructing domain types. The frame charge ends when the decoder drops; queued SETs keep the payload charge. The queue bounds waiting SET count; the shared in-flight budget bounds charged request and response bytes.
 
-A `Reservation` releases its charge on drop. Queued SETs retain it through completion. GET returns an `Option<ReadLease>`; a present lease holds both the value and a response charge until it is dropped. A slow reader can therefore retain an old value without holding the map lock.
+A `Reservation` releases its charge on drop. Queued SETs retain it through completion. GET returns an `Option<ReadLease>`; a present lease charges the retained value and, before encoding, its reply buffer. Both remain charged until sending ends. If the buffer does not fit, GET returns BUSY. Small status replies and bounded frame metadata are per-connection overhead. A slow reader can retain an old value without holding the map lock.
 
 Tenant and node quotas count current key/value bytes separately from temporary reservations. The writer checks quota changes in order, including earlier accepted writes in the same batch. Overwrites replace the old value's charge. These counters do not cap total process memory: hash tables, thread stacks, and allocator overhead need headroom.
 

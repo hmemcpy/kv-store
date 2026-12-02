@@ -11,11 +11,13 @@ Both servers use clap to parse options and generate help. Options accept `--max-
 | Area | Options |
 | --- | --- |
 | Connections and queue | `--max-connections`, `--queue-capacity` |
-| Request framing | `--max-key-bytes`, `--max-value-bytes`, `--max-request-bytes`, `--max-header-bytes`, `--max-arguments` |
+| Requests | `--max-key-bytes`, `--max-value-bytes`, `--max-request-bytes` |
 | Memory | `--inflight-bytes`, `--tenant-quota-bytes`, `--node-quota-bytes` |
 | Batching and deadlines | `--batch-bytes`, `--io-timeout-ms` |
 
 Byte quotas count key plus value bytes. Fixed storage bounds are independent of configurable admission limits. [Defaults](storage-format.md#serving-limits-and-disk-space).
+
+The shared [RESP2 codec](../crates/protocol/src/lib.rs) fixes headers at 64 bytes and arrays at eight arguments. These are code constants, not runtime options. Only flat arrays of bulk strings are accepted as requests. The request-size limit includes all RESP framing. The server charges both frame buffers and owned payload copies, and both read values and encoded replies, while they coexist.
 
 Runtime failures exit with status 1. The server entry points use anyhow to report error context; the engine and transports retain typed errors and `io::Result`.
 

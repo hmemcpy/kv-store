@@ -11,26 +11,21 @@ pub fn protocol(binary: &Path) -> Result<()> {
     let key = b"\0\xff\r\n";
     let bytes = b"\xff\0a\r\nb\n\r";
     equal("missing empty key", client.get(b"")?, Reply::Bulk(None))?;
-    // Send incomplete delimiters and verify that no premature reply arrives.
-    client.send(b"*3\r")?;
-    super::durability::quiet(&mut client)?;
-    client.send(b"\n$3\r\nsEt\r\n$4\r")?;
-    super::durability::quiet(&mut client)?;
-    client.send(b"\n")?;
-    client.send(key)?;
-    client.send(b"\r")?;
-    super::durability::quiet(&mut client)?;
-    client.send(b"\n$8\r\n")?;
-    client.send(bytes)?;
-    client.send(b"\r\n*2\r\n$3\r\ngEt\r\n$4\r\n")?;
-    client.send(key)?;
-    client.send(b"\r\n")?;
-    equal("binary SET", client.read_reply()?, Reply::Ok)?;
-    equal(
-        "pipelined mixed-case GET",
-        client.read_reply()?,
-        bulk(bytes),
-    )?;
+    let frame = [
+        b"*3\r\n$3\r\nsEt\r\n$4\r\n".as_slice(),
+        key,
+        b"\r\n$8\r\n",
+        bytes,
+        b"\r\n",
+    ]
+    .concat();
+    for split in [1, 3, 4, frame.len() - 1] {
+        client.send(&frame[..split])?;
+        super::durability::quiet(&mut client)?;
+        client.send(&[&frame[split..], &get(key).encode()?].concat())?;
+        equal("binary SET", client.read_reply()?, Reply::Ok)?;
+        equal("pipelined GET", client.read_reply()?, bulk(bytes))?;
+    }
     equal(
         "other local client shares tenant",
         peer.get(key)?,
@@ -46,8 +41,9 @@ pub fn protocol(binary: &Path) -> Result<()> {
         b"*1\r\n$4\r\nPING\r\n".as_slice(),
         b"*1\r\n$3\r\nGET\r\n",
         b"*2\r\n$3\r\nSET\r\n$1\r\nx\r\n",
+        b"*0\r\n",
     ] {
-        client.send(&[invalid, &get(key).encode()].concat())?;
+        client.send(&[invalid, &get(key).encode()?].concat())?;
         error(
             "recoverable semantic rejection",
             client.read_reply()?,
@@ -65,6 +61,8 @@ pub fn protocol(binary: &Path) -> Result<()> {
         b"*2\r\n$-1\r\n",
         b"*2\r\n$184467440737095516160\r\n",
         b"*2\r\n$3\r\nGETxx",
+        b"*1\r\n*1\r\n",
+        b"*999999999\r\n",
         b"!2\r\n",
     ] {
         let mut other = server.connect()?;
@@ -101,56 +99,39 @@ pub fn protocol(binary: &Path) -> Result<()> {
 
 pub fn request_limits(binary: &Path) -> Result<()> {
     // Each fixture makes exactly one independent limit decisive.
-    let cases: &[(&str, &str, &[u8], &[u8])] = &[
+    let cases = [
         (
             "--max-key-bytes",
             "4",
-            b"*3\r\n$3\r\nSET\r\n$4\r\n1234\r\n$0\r\n\r\n",
-            b"*3\r\n$3\r\nSET\r\n$5\r\n12345\r\n$0\r\n\r\n",
+            set(b"1234", b"").encode()?,
+            set(b"12345", b"").encode()?,
         ),
         (
             "--max-value-bytes",
             "5",
-            b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\n12345\r\n",
-            b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$6\r\n123456\r\n",
-        ),
-        (
-            "--max-arguments",
-            "3",
-            b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$0\r\n\r\n",
-            b"*4\r\n$3\r\nSET\r\n$1\r\nk\r\n$0\r\n\r\n$0\r\n\r\n",
-        ),
-        (
-            "--max-header-bytes",
-            "8",
-            b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n",
-            b"*000000000002\r\n$3\r\nGET\r\n$1\r\nk\r\n",
+            set(b"k", b"12345").encode()?,
+            set(b"k", b"123456").encode()?,
         ),
     ];
-    for &(option, limit, within, over) in cases {
+    for (option, limit, within, over) in cases {
         let f = Fixture::new(binary, "request-limit")?;
         let server = f.start(&[option, limit])?;
         let mut client = server.connect()?;
-        client.send(within)?;
-        let expected = if option == "--max-header-bytes" {
-            Reply::Bulk(None)
-        } else {
-            Reply::Ok
-        };
-        equal(option, client.read_reply()?, expected)?;
-        client.send(over)?;
+        client.send(&within)?;
+        equal(option, client.read_reply()?, Reply::Ok)?;
+        client.send(&over)?;
         error(option, client.read_reply()?, "TOO_LARGE")?;
         closed(&mut client)?;
         server.shutdown()?;
     }
     let f = Fixture::new(binary, "total-request")?;
-    let exact = set(b"k", b"payload").encode();
+    let exact = set(b"k", b"payload").encode()?;
     let limit = exact.len().to_string();
     let server = f.start(&["--max-request-bytes", &limit])?;
     let mut client = server.connect()?;
     client.send(&exact)?;
     equal("exact wire size", client.read_reply()?, Reply::Ok)?;
-    client.send(&set(b"k", b"overlong").encode())?;
+    client.send(&set(b"k", b"overlong").encode()?)?;
     error("wire cap + 1", client.read_reply()?, "TOO_LARGE")?;
     closed(&mut client)?;
     let mut fresh = server.connect()?;
@@ -194,6 +175,8 @@ pub fn configuration(binary: &Path) -> Result<()> {
         ["--experiment", "baseline"],
         ["--control-dir", "unused-controls"],
         ["--tenant-listeners", "2=127.0.0.1:0"],
+        ["--max-header-bytes", "64"],
+        ["--max-arguments", "8"],
     ] {
         f.refuse(&args).map_err(|e| format!("{args:?}: {e}"))?;
     }
@@ -231,7 +214,8 @@ pub fn connection_limit(binary: &Path) -> Result<()> {
     )?;
     let mut excess = server.connect()?;
     closed(&mut excess)?;
-    held.send(b"*3\r\n$3\r\nSET\r\n$1\r\nx\r\n$50\r\nshort")?;
+    let partial = set(b"x", &[b'v'; 50]).encode()?;
+    held.send(&partial[..partial.len() - 1])?;
     // The partial upload times out and releases its connection and reservations.
     match held.read_reply() {
         Err(e)
@@ -253,20 +237,39 @@ pub fn connection_limit(binary: &Path) -> Result<()> {
 
 pub fn inflight_limit(binary: &Path) -> Result<()> {
     let f = Fixture::new(binary, "inflight")?;
+    let seed = f.start(&[])?;
+    equal(
+        "seed reply above lowered budget",
+        seed.connect()?.set(b"large", &[b'x'; 29])?,
+        Reply::Ok,
+    )?;
+    seed.shutdown()?;
     let server = f.start(&["--inflight-bytes", "64"])?;
     let mut first = server.connect()?;
     let mut second = server.connect()?;
-    second.send(b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$61\r\n")?;
+    second.send(b"*1\r\n$54\r\n")?;
     error("BUSY before a body is sent", second.read_reply()?, "BUSY")?;
     closed(&mut second)?;
-    first.send(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$60\r\n")?;
-    first.send(&[vec![b'x'; 60], b"\r\n".to_vec()].concat())?;
+    let frame = set(b"a", &[b'x'; 18]).encode()?;
+    first.send(&frame[..4])?;
+    first.send(&frame[4..])?;
     equal("admitted partial upload", first.read_reply()?, Reply::Ok)?;
     equal(
         "reservation released on completion",
         first.set(b"c", b"12345678")?,
         Reply::Ok,
     )?;
+    let mut copy_limit = server.connect()?;
+    error(
+        "decoded copy also charged",
+        copy_limit.set(b"b", &[b'x'; 19])?,
+        "BUSY",
+    )?;
+    closed(&mut copy_limit)?;
+    error("reply copy also charged", first.get(b"large")?, "BUSY")?;
+    for _ in 0..2 {
+        equal("reply budget released", first.get(b"a")?, bulk(&[b'x'; 18]))?;
+    }
     server.shutdown()?;
     let server = f.start(&[])?;
     equal(
@@ -286,9 +289,9 @@ pub fn quota_order(binary: &Path) -> Result<()> {
         equal("fill to six bytes", head.set(b"h", b"")?, Reply::Ok)?;
         head.send(
             &[
-                set(b"f", b"1").encode(),
-                set(b"s", b"").encode(),
-                set(b"a", b"1").encode(),
+                set(b"f", b"1").encode()?,
+                set(b"s", b"").encode()?,
+                set(b"a", b"1").encode()?,
             ]
             .concat(),
         )?;

@@ -39,7 +39,7 @@ The connection address is an IP socket address (`SocketAddr`), including bracket
 | `send(bytes)` / `read_reply()` | Low-level manual pipelining; consume one reply per command in order |
 | `peek(timeout)` | Non-consuming readiness probe used by validation; a probe timeout leaves the stream usable |
 
-Empty keys and values are supported. `Bulk(Some(vec![]))` is distinct from `Bulk(None)`. Replies have a 4 KiB header bound and 64 MiB value bound, matching the server's hard value limit rather than its lower default SET admission limit.
+Empty keys and values are supported. `Bulk(Some(vec![]))` is distinct from `Bulk(None)`. The shared `kv-protocol` crate derives Serde traits on its request and response enums and provides a custom RESP2 codec for them. Replies have a 64-byte header bound and 64 MiB value bound, matching the server's hard value limit rather than its lower default SET admission limit. `Command::encode()` returns `io::Result<Vec<u8>>`.
 
 ### Failures never trigger automatic retries
 

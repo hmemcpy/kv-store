@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/protocol",
     "crates/kv-store",
     "crates/client",
     "crates/tokio-server",

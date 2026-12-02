@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+kv-protocol = { path = "../protocol" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 

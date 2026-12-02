@@ -43,7 +43,15 @@ The PDF leaves the transport and encoding open:
 
 ### Alternatives considered: protocol
 
-**Why RESP2 rather than a text line protocol?** Redis's RESP2 protocol gives each argument a length. Newlines, zero bytes, and arbitrary binary data need no escaping. Only GET and SET are supported, not the full Redis command set. The tested hexadecimal line format sent more bytes and was slower for large values; that result does not cover every possible text protocol. [Protocol comparison][transport-study].
+**Why RESP2 rather than a text line protocol?** Redis's RESP2 protocol gives each argument a length. Newlines, zero bytes, and arbitrary binary data need no escaping. The supported commands are GET and SET. The tested hexadecimal line format sent more bytes and was slower for large values; that result does not cover every possible text protocol. [Protocol comparison][transport-study].
+
+**How does Serde fit?** The shared [request and response enums](../crates/protocol/src/lib.rs) derive `Serialize` and `Deserialize`. Our [serializer](../crates/protocol/src/ser.rs) and [deserializer](../crates/protocol/src/de.rs) implement Serde's interfaces for these message shapes. Variant names become command names, and byte fields become length-prefixed arguments. The response variants map to OK, an optional byte value, or an error line. `serde_bytes` makes byte slices use Serde's byte-string interface rather than a sequence of numbers. There is no third-party protocol library or general-purpose frame enum.
+
+**What does the codec support?** Only the shapes needed by GET/SET and their replies. Command arguments are flat byte strings. Unit response variants use a status line; `VALUE` holds optional bytes and `ERROR` holds text without CR or LF. Numeric fields, maps, structs, and nested messages are not supported. This keeps the wire rules behind Serde without building a general serialization format.
+
+**What checks remain outside the derives?** The [frame reader](../crates/protocol/src/framing.rs) admits flat bulk-string arrays, caps headers at 64 bytes and arrays at eight arguments, and reserves buffer growth before reading payloads. It checks lengths and CRLF endings before deserialization. The derived enum defines command names and argument counts; unknown commands or wrong counts receive INVALID_REQUEST. Socket reads, deadlines, and memory admission remain explicit because Serde does not manage transport resources.
+
+**What does buffering cost?** Requests are buffered, then accepted key/value bytes are copied into checked domain types. Replies copy values into an encoding buffer outside the map lock. Both buffers and payload copies count against the byte budget while they coexist, so large operations need roughly twice their payload size plus framing. Small status replies and bounded frame metadata are per-connection overhead. This is an implementation choice, not a RESP requirement or a measured speed improvement.
 
 **Does a tenant ID provide security?** No. It separates stored names, but every connection receives the configured ID. Recovery retains other tenants' data too. Untrusted access would need authentication and a way to bind each connection to its tenant.
 
@@ -53,13 +61,13 @@ The PDF leaves the transport and encoding open:
 
 | Component | Owns or does |
 | --- | --- |
-| [Connection worker](../crates/kv-store/src/server.rs) | Reads a request with the shared [decoder](../crates/kv-store/src/resp.rs), calls the store, and sends a reply. |
+| [Connection worker](../crates/kv-store/src/server.rs) | Reads a request with the shared [decoder](../crates/kv-store/src/wire.rs), calls the store, and sends a reply. |
 | [Engine](../crates/kv-store/src/engine.rs) | Recovers the database, starts the writer, and drains accepted writes at shutdown. |
 | [Store](../crates/kv-store/src/engine.rs) | A shared handle for reads, byte reservations, and submitting SETs. `try_set` queues work without waiting for space. |
 | [Writer](../crates/kv-store/src/writer.rs) | Consumes the queue, checks quotas, appends and syncs records, then updates the map and completes requests. |
 | [Directory](../crates/kv-store/src/disk.rs) | Holds the OS file lock and handles file creation, replay, and incomplete-tail repair. |
 
-Each tenant has a `HashMap<Key, Arc<Value>>` behind an `RwLock`: several readers can hold the lock, or one writer can. `Arc` is a shared ownership handle. It lets a reply keep a value alive after releasing the map lock, without copying its bytes.
+Each tenant has a `HashMap<Key, Arc<Value>>` behind an `RwLock`: several readers can hold the lock, or one writer can. `Arc` is a shared ownership handle. It lets a reply keep a value alive after releasing the map lock, without copying under that lock. Encoding copies it later.
 
 [`Key` and `Value`](../crates/kv-store/src/lib.rs) hold read-only boxed byte slices. Their constructors enforce fixed size bounds. A [`Reservation`](../crates/kv-store/src/budget.rs) charges temporary bytes to a shared budget and releases that charge when dropped. A [`ReadLease`](../crates/kv-store/src/engine.rs) holds a value and its response charge until sending finishes.
 
@@ -99,13 +107,13 @@ The central ordering is in [`Writer::process`](../crates/kv-store/src/writer.rs)
 
 [`Store::get`](../crates/kv-store/src/engine.rs) takes a short read lock, finds the value, reserves response bytes, and clones its shared handle. It releases the lock before socket output. GET does not access disk or join the writer queue.
 
-During a SET's sync, GET can return the previous committed value. A slow client can keep those old bytes alive after an overwrite. Its `ReadLease` keeps them charged to the temporary byte budget until the reply ends.
+During a SET's sync, GET can return the previous committed value. A slow client can keep those old bytes alive after an overwrite. Its `ReadLease` keeps both the value and encoded reply charged to the temporary byte budget until sending ends. If the reply buffer does not fit, GET returns BUSY.
 
 ### Alternatives considered: reads
 
 **Why not one command loop? Are reads lock-free?** A command loop is simpler, but a synchronous disk wait also stops reads. The paused-sync experiment demonstrated this, and normal read-heavy tests showed higher GET latency. Separate reads avoid that wait, but they can still wait for a map write lock during publication or growth. [Read-path comparison][core-study].
 
-**Why share values instead of copying?** Copying 1 MiB under the read lock increased measured lock hold time from 0.39 to 143 microseconds per GET. Sharing avoids that copy, at the cost of reference counting and retaining old values. The tests did not establish where tiny copies become cheaper. [Value-sharing trials][core-study].
+**Why share values instead of copying under the lock?** Copying 1 MiB under the read lock increased measured lock hold time from 0.39 to 143 microseconds per GET. Sharing avoids copying under the lock, at the cost of reference counting and retaining old values. The reply encoder still copies after releasing the lock. The tests did not establish where tiny copies become cheaper. [Value-sharing trials][core-study].
 
 ## 5. Failure results
 
@@ -227,7 +235,7 @@ The PDF's “What your design should cover” headings map to these sections:
 | --- | --- | --- |
 | “Requirements and assumptions” | §1: contract and scope | [Configuration](../crates/kv-store/src/config.rs) |
 | “High-level architecture” | §2–4: ownership, writes, reads | [Engine](../crates/kv-store/src/engine.rs), [server](../crates/kv-store/src/server.rs) |
-| “Clients and protocol” | §1: RESP2 and client | [Decoder](../crates/kv-store/src/resp.rs), [client](../crates/client/src/lib.rs), [protocol tests](../tests/validation/src/admission.rs) |
+| “Clients and protocol” | §1: RESP2 and client | [Codec](../crates/protocol/src/lib.rs), [decoder](../crates/kv-store/src/wire.rs), [client](../crates/client/src/lib.rs), [protocol tests](../tests/validation/src/admission.rs) |
 | “Data structures” | §2: hash map, shared bytes, locks | [Map](../crates/kv-store/src/map.rs), [domain types](../crates/kv-store/src/lib.rs), [type tests](../tests/kv-store/doctests.rs) |
 | “Storage and durability” | §3, §6–7: sync, replay, omissions | [Writer](../crates/kv-store/src/writer.rs), [recovery](../crates/kv-store/src/disk.rs), [storage tests](../tests/validation/src/storage.rs) |
 | “Concurrency control” | §3–4: writer order and read locks | [Writer](../crates/kv-store/src/writer.rs), [map](../crates/kv-store/src/map.rs), [lease tests](../tests/kv-store/engine.rs) |

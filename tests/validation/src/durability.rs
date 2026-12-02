@@ -26,7 +26,7 @@ pub fn visibility(binary: &Path) -> Result<()> {
     let read = get(b"k");
     let write_call = history.begin(1, 1, write.clone());
     let read_call = history.begin(1, 1, read.clone());
-    session.send(&[write.encode(), read.encode()].concat())?;
+    session.send(&[write.encode()?, read.encode()?].concat())?;
     let reply = session.read_reply()?;
     history.finish(write_call, Some(&reply))?;
     equal("SET reply first", reply, Reply::Ok)?;
@@ -66,7 +66,7 @@ pub fn lost_replies(binary: &Path) -> Result<()> {
     let history = History::default();
     let cmd = set(b"retry", b"first");
     let call = history.begin(1, 1, cmd.clone());
-    origin.send(&cmd.encode())?;
+    origin.send(&cmd.encode()?)?;
     // The originating reply stays unread until the connection is dropped.
     let start = Instant::now();
     loop {
@@ -177,7 +177,7 @@ pub fn process_crash(binary: &Path) -> Result<()> {
         client.set(b"seed", b"survives")?,
         Reply::Ok,
     )?;
-    client.send(&set(b"pending", b"next").encode())?;
+    client.send(&set(b"pending", b"next").encode()?)?;
     server.kill()?;
     let recovered = f.start(&[])?;
     let mut client = recovered.connect()?;
@@ -299,7 +299,8 @@ pub fn graceful_shutdown(binary: &Path) -> Result<()> {
         Reply::Ok,
     )?;
     let mut partial = server.connect()?;
-    partial.send(b"*3\r\n$3\r\nSET\r\n$4\r\nlate\r\n$8\r\n")?;
+    let frame = set(b"late", b"incomplete").encode()?;
+    partial.send(&frame[..frame.len() - 1])?;
     quiet(&mut partial)?;
     server.shutdown()?;
     closed(&mut partial)?;
