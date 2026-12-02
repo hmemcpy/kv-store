@@ -87,7 +87,7 @@ pub fn lost_replies(binary: &Path) -> Result<()> {
     history.finish(call, None)?;
     equal(
         "not visible yet",
-        peer.get(b"disconnect")?,
+        history.request(&mut peer, 1, 2, get(b"disconnect"))?,
         Reply::Bulk(None),
     )?;
     f.point("after_publish", "pause")?;
@@ -95,10 +95,18 @@ pub fn lost_replies(binary: &Path) -> Result<()> {
     f.controls.wait_hit("after_publish")?;
     equal(
         "accepted write published after sender left",
-        peer.get(b"disconnect")?,
+        history.request(&mut peer, 1, 2, get(b"disconnect"))?,
         bulk(b"survives"),
     )?;
+    let disconnect_deadline = history.now_ns();
     f.controls.clear("after_publish", "pause")?;
+    // The writer must consume the release before we rearm the same pause.
+    // A later acknowledged write proves it left the earlier hook.
+    equal(
+        "writer passed the first publication pause",
+        peer.set(b"barrier", b"")?,
+        Reply::Ok,
+    )?;
 
     let mut retry = server.connect()?;
     f.point("after_publish", "pause")?;
@@ -111,9 +119,10 @@ pub fn lost_replies(binary: &Path) -> Result<()> {
     history.finish(call, None)?;
     equal(
         "committed change is visible before its lost reply",
-        peer.get(b"retry")?,
+        history.request(&mut peer, 1, 2, get(b"retry"))?,
         bulk(b"first"),
     )?;
+    let retry_deadline = history.now_ns();
     f.controls.clear("after_publish", "pause")?;
     equal(
         "intervening write",
@@ -128,7 +137,7 @@ pub fn lost_replies(binary: &Path) -> Result<()> {
     )?;
     equal(
         "retry overwrote intervening value",
-        peer.get(b"retry")?,
+        history.request(&mut peer, 1, 2, get(b"retry"))?,
         bulk(b"first"),
     )?;
     equal(
@@ -152,6 +161,22 @@ pub fn lost_replies(binary: &Path) -> Result<()> {
         "retried write survives restart",
         peer.get(b"retry")?,
         bulk(b"first"),
+    )?;
+    equal(
+        "checked disconnected SET history",
+        history.check_key(
+            1,
+            b"disconnect",
+            None,
+            Some(Some(b"survives")),
+            disconnect_deadline,
+        )?,
+        true,
+    )?;
+    equal(
+        "checked retry history",
+        history.check_key(1, b"retry", None, Some(Some(b"first")), retry_deadline)?,
+        true,
     )?;
     recovered.shutdown()
 }
@@ -290,7 +315,13 @@ pub fn io_failures(binary: &Path) -> Result<()> {
         error(
             point,
             history.request(&mut client, 1, 1, set(b"key", b"next"))?,
-            "OUTCOME_UNKNOWN",
+            // The fault ran before issuing any append I/O. All later hooks
+            // require uncertainty, even if a GET reveals the write published.
+            if point == "before_append" {
+                "WRITES_UNAVAILABLE"
+            } else {
+                "OUTCOME_UNKNOWN"
+            },
         )?;
         equal(
             "failure trigger is single shot",
