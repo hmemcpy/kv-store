@@ -1,0 +1,73 @@
+rust runtime toolchain:
+rustc 1.91.1 (ed61e7d7e 2025-11-07)
+binary: rustc
+commit-hash: ed61e7d7e242494fb7057f2657300d9e77bb4fcb
+commit-date: 2025-11-07
+host: x86_64-unknown-linux-gnu
+release: 1.91.1
+LLVM version: 21.1.2
+OS: Linux 6.1.189+ #1 SMP PREEMPT_DYNAMIC Mon Nov  2 21:08:28 UTC 2026
+architecture: x86_64
+visible CPUs: 8
+CPU: Intel(R) Xeon(R) Processor @ 2.60GHz
+memory: 16392016 kB
+cgroup cpu.max: unavailable
+cgroup memory.max: unavailable
+filesystem and storage source:
+Filesystem     Type 1024-blocks    Used Available Capacity Mounted on
+/dev/root      ext4    67107524 5239916  61587032       8% /
+block devices (underlying device may not be visible):
+NAME TYPE ROTA MODEL  SIZE
+vda  disk    1       68.4G
+CLK_TCK: 100
+build profile: "release"
+driver arguments: ["target/release/kv-bench", "--profile", "release", "--trials", "4", "--seed", "42", "--evidence", "/home/user/workspace/repo/.amp/in/orb-backup/a10-results/validation.txt", "--variant", "blocking", "target/release/kv-server", "sha256:8274d81ace2f85366348d467554d52290cb9c2f4111549bf0da48af8c180a7c1", "sync-before-ok", "--variant", "tokio", "target/release/kv-tokio-server", "sha256:8274d81ace2f85366348d467554d52290cb9c2f4111549bf0da48af8c180a7c1+448104e851b6c32f4c73d4708c2fcafd39340604", "sync-before-ok", "--server-arg", "--max-connections", "--server-arg", "512", "--server-arg", "--io-timeout-ms", "--server-arg", "30000", "--output", "/home/user/workspace/repo/.amp/in/orb-backup/a10-results/active-1", "--workload", "hot", "--mode", "closed", "--clients", "1", "--ops", "10000", "--warmup", "1000"]
+configuration:
+Config {
+    output: "/home/user/workspace/repo/.amp/in/orb-backup/a10-results/active-1",
+    variants: [
+        Variant {
+            label: "blocking",
+            binary: "target/release/kv-server",
+            revision: "sha256:8274d81ace2f85366348d467554d52290cb9c2f4111549bf0da48af8c180a7c1",
+            sync: "sync-before-ok",
+        },
+        Variant {
+            label: "tokio",
+            binary: "target/release/kv-tokio-server",
+            revision: "sha256:8274d81ace2f85366348d467554d52290cb9c2f4111549bf0da48af8c180a7c1+448104e851b6c32f4c73d4708c2fcafd39340604",
+            sync: "sync-before-ok",
+        },
+    ],
+    mode: Closed,
+    workload: Hot,
+    clients: 1,
+    idle_clients: 0,
+    ops: 10000,
+    warmup: 1000,
+    trials: 4,
+    seed: 42,
+    keys: 1,
+    key_bytes: 9,
+    value_bytes: 256,
+    write_percent: 50,
+    slow_clients: 0,
+    slow: 100ms,
+    timeout: 3s,
+    profile: "release",
+    evidence: Some(
+        "/home/user/workspace/repo/.amp/in/orb-backup/a10-results/validation.txt",
+    ),
+    server_metrics: true,
+    keep_data: false,
+    server_args: [
+        "--max-connections",
+        "512",
+        "--io-timeout-ms",
+        "30000",
+    ],
+}
+variant blocking revision "sha256:8274d81ace2f85366348d467554d52290cb9c2f4111549bf0da48af8c180a7c1", sync policy "sync-before-ok": 153c3d899f6b8c2e01e70cc929bc67d51f7f5c0431a5c1f16b8aba0ef89a7571  /home/user/workspace/repo/.amp/in/orb-backup/integration/target/release/kv-server
+variant tokio revision "sha256:8274d81ace2f85366348d467554d52290cb9c2f4111549bf0da48af8c180a7c1+448104e851b6c32f4c73d4708c2fcafd39340604", sync policy "sync-before-ok": f2bc55c0b827aba78131d6491d7d61a34f2dc405cb2b8183b5fb7055e0670915  /home/user/workspace/repo/.amp/in/orb-backup/integration/target/release/kv-tokio-server
+External evidence supplied; review it against this run's revisions, guarantees and scenario before interpreting.
+Unlisted server budgets: variant defaults; verify they match before comparing.

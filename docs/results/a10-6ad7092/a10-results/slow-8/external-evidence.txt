@@ -1,0 +1,121 @@
+Shared core on both servers: sha256:8274d81ace2f85366348d467554d52290cb9c2f4111549bf0da48af8c180a7c1
+Tokio transport: 448104e851b6c32f4c73d4708c2fcafd39340604
+Validator: 0cdda8cb0febe5ec978865c314dea6cb77064218
+Benchmark source archive SHA-256: 3f0b9e143c49e28381996dc82b12fe83cafa4973cea834d79a3097614bee8a96
+97c6f1e7a78d8a5e2eaa537d7acee7c41c121fb42ae9788243e7c7191668d8ae  ../fault-target/release/kv-server
+7ce636fe9bd9e55412e50cb8eee7c7d70e5052832d5788da83598be0e2e0c043  ../fault-target/release/kv-tokio-server
+356c4f0a776db3bc346efbb6edf0b2e24cd60ea622c76d3feb3dde33682f68f7  ../fault-target/release/kv-validate
+
+--- baseline ---
+PASS protocol (0.261s)
+PASS request-limits (0.068s)
+kv-server: invalid connection, queue, request, in-flight, or time limit
+kv-server: invalid connection, queue, request, in-flight, or time limit
+kv-server: --batch-bytes must fit one maximum legal SET record
+kv-server: invalid connection, queue, request, in-flight, or time limit
+kv-server: --bind must use a loopback IP
+kv-server: bad value for --tenant
+kv-server: bad value for --segment-bytes
+kv-server: unknown option: --not-a-server-option
+PASS configuration (0.021s)
+PASS connection-limit (1.236s)
+PASS slow-reader (0.976s)
+PASS inflight-limit (0.030s)
+PASS queue-and-quota-order (0.101s)
+PASS disk-budget (0.039s)
+writes disabled (append, sync, or before publication): failed to write whole buffer
+PASS batch-boundary (0.102s)
+PASS visibility-and-session-order (0.130s)
+PASS lost-replies (0.256s)
+kv-server: cannot own data directory: lock acquisition failed because the operation would block
+kv-server: missing manifest in nonempty data directory
+kv-server: missing manifest in existing data directory
+PASS ownership (0.037s)
+PASS crash-boundaries (0.197s)
+writes disabled (before append): injected before_append failure
+writes disabled (append, sync, or before publication): injected after_append failure
+writes disabled (append, sync, or before publication): injected before_sync failure
+writes disabled (append, sync, or before publication): injected after_sync failure
+writes disabled (append, sync, or before publication): injected before_publish failure
+writes disabled (after publication): injected after_publish failure
+writes disabled (append, sync, or before publication): failed to write whole buffer
+PASS io-failures (0.233s)
+PASS graceful-shutdown (0.039s)
+kv-server: bad record header checksum
+kv-server: bad record checksum
+kv-server: record lengths exceed v1 format limits
+kv-server: bad record checksum
+kv-server: sealed segment length mismatch
+kv-server: sealed segment length mismatch
+kv-server: No such file or directory (os error 2)
+kv-server: No such file or directory (os error 2)
+kv-server: missing manifest in nonempty data directory
+kv-server: bad manifest checksum
+kv-server: bad segment header or checksum
+PASS corruption-and-truncation (0.062s)
+kv-server: unsupported segment version
+kv-server: unsupported manifest version
+PASS historical-format-and-lowered-limits (0.036s)
+writes disabled (before append): injected manifest_after_rename failure
+PASS rotation-boundaries (0.106s)
+writes disabled (installing compaction): injected manifest_after_rename failure
+PASS compaction-boundaries (0.309s)
+PASS compaction-memory-budget (0.022s)
+20 scenarios passed
+
+--- tokio ---
+PASS protocol (0.237s)
+PASS request-limits (0.055s)
+kv-tokio-server: invalid connection, queue, request, in-flight, or time limit
+kv-tokio-server: invalid connection, queue, request, in-flight, or time limit
+kv-tokio-server: --batch-bytes must fit one maximum legal SET record
+kv-tokio-server: invalid connection, queue, request, in-flight, or time limit
+kv-tokio-server: --bind must use a loopback IP
+kv-tokio-server: bad value for --tenant
+kv-tokio-server: bad value for --segment-bytes
+kv-tokio-server: unknown option: --not-a-server-option
+PASS configuration (0.023s)
+PASS connection-limit (1.212s)
+PASS slow-reader (0.959s)
+PASS inflight-limit (0.028s)
+PASS queue-and-quota-order (0.098s)
+PASS disk-budget (0.038s)
+writes disabled (append, sync, or before publication): failed to write whole buffer
+PASS batch-boundary (0.115s)
+PASS visibility-and-session-order (0.129s)
+PASS lost-replies (0.251s)
+kv-tokio-server: cannot own data directory: lock acquisition failed because the operation would block
+kv-tokio-server: missing manifest in nonempty data directory
+kv-tokio-server: missing manifest in existing data directory
+PASS ownership (0.040s)
+PASS crash-boundaries (0.174s)
+writes disabled (before append): injected before_append failure
+writes disabled (append, sync, or before publication): injected after_append failure
+writes disabled (append, sync, or before publication): injected before_sync failure
+writes disabled (append, sync, or before publication): injected after_sync failure
+writes disabled (append, sync, or before publication): injected before_publish failure
+writes disabled (after publication): injected after_publish failure
+writes disabled (append, sync, or before publication): failed to write whole buffer
+PASS io-failures (0.214s)
+PASS graceful-shutdown (0.046s)
+kv-tokio-server: bad record header checksum
+kv-tokio-server: bad record checksum
+kv-tokio-server: record lengths exceed v1 format limits
+kv-tokio-server: bad record checksum
+kv-tokio-server: sealed segment length mismatch
+kv-tokio-server: sealed segment length mismatch
+kv-tokio-server: No such file or directory (os error 2)
+kv-tokio-server: No such file or directory (os error 2)
+kv-tokio-server: missing manifest in nonempty data directory
+kv-tokio-server: bad manifest checksum
+kv-tokio-server: bad segment header or checksum
+PASS corruption-and-truncation (0.077s)
+kv-tokio-server: unsupported segment version
+kv-tokio-server: unsupported manifest version
+PASS historical-format-and-lowered-limits (0.038s)
+writes disabled (before append): injected manifest_after_rename failure
+PASS rotation-boundaries (0.098s)
+writes disabled (installing compaction): injected manifest_after_rename failure
+PASS compaction-boundaries (0.285s)
+PASS compaction-memory-budget (0.024s)
+20 scenarios passed

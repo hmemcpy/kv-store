@@ -1,0 +1,26 @@
+initial=missing
+operations=[
+    Operation {
+        invoked: 627,
+        completed: 651677,
+        call: Set {
+            value: [
+                1,
+            ],
+            outcome: Committed,
+        },
+    },
+    Operation {
+        invoked: 651867,
+        completed: 747396,
+        call: Get(
+            Some(
+                [
+                    1,
+                ],
+            ),
+        ),
+    },
+]
+recovered=Some([1])
+check_history=Ok(true)
