@@ -26,7 +26,7 @@ Every baseline passed. `Pass` below means the alternative met its intended corre
 | A12 | Coalesced publication | Pass forced same-key and distinct batches; all log records and replies retained. | Map assignments, lock/publication cost and hot/distinct tails. |
 | A13 | Publish before sync | Weaker: GET exposes new data while sync is paused; the model can lose that data. | Separate normal timing and explicit changed-contract label. |
 | A14 | Background sync | Weaker: OK precedes sync; the model can lose acknowledged writes. | Ack-to-sync interval, records/bytes at risk and SET tails. |
-| A15 | Concurrent session dispatch | Weaker: pipelined GET returns old before SET's OK; the fenced control returns OK then new. | Equal-depth pipeline throughput and fence cost; no mixed-reply misassociation. |
+| A15 | Concurrent session dispatch | Weaker: pipelined GET returns old before SET's OK; the fenced control returns OK then new. | [Measured](transport-experiments.md#matched-release-measurements): all nine equal-depth read-only cases favored the fence by median throughput. Representative final-source rerun agreed. Keep the fence; no crossover established. |
 
 ## Storage and boundary results
 
@@ -41,9 +41,9 @@ Every baseline passed. `Pass` below means the alternative met its intended corre
 | S07 | Trigger near hard limit | Weaker progress: at a 600-byte budget the fourth SET consumes space needed for a 131-byte rewrite. Baseline rejects it and reclaims. Partial append/rewrite StorageFull controls pass. | Budget sensitivity and last successful rewrite; errors are injected, not a physically full filesystem. |
 | S08 | Version dispatch; latest-only | Dispatch passes genuine old/v2/mixed files and lowered SET caps. Latest-only refuses genuine v1; both refuse unknown versions. | Startup/normal cost for equivalent format inputs; fixture provenance retained. |
 | S09 | Unprotected directory | Weaker: two owners acknowledge writes but each serves stale data for the other's key. A single owner replays both in this interleaving. | Normal lock/startup cost; no claim of lost acknowledgements in this fixture. |
-| S10 | Hex-escaped line protocol | Pass exact binary, empty, split and pipelined input. Hex requests expand and can hit the wire cap sooner. | Wire expansion, throughput/tails and parser cost at matched valid sizes. |
-| S11 | Raw vectors validated by handler | Pass matching malformed/oversize errors and unchanged AOF/restart state. Five typed-boundary compile-fail checks pass separately. | Matched valid-path work and timings; raw mode still retains early memory guards. |
-| S12 | Generic failure | Weaker: identical FAILURE hides definite non-admission versus a replayed write. Blind retries overwrite the competitor in either mode. | Normal timing plus explicit loss of client information. |
+| S10 | Hex-escaped line protocol | Pass exact binary, empty, split and pipelined input. Hex requests expand and can hit the wire cap sooner. | [Measured](transport-experiments.md#matched-release-measurements): at 1 MiB, final-source median throughput was 3,677 RESP2 versus 284 hex ops/s. Keep RESP2. This includes byte-at-a-time parsing and wire expansion, not isolated parser CPU. |
+| S11 | Raw vectors validated by handler | Pass matching malformed/oversize errors and unchanged AOF/restart state. Five typed-boundary compile-fail checks pass separately. | [Measured](transport-experiments.md#matched-release-measurements): 12/13 initial ranges overlapped; the one raw-vector advantage did not repeat on final source. Keep the typed boundary. No stable crossover; allocation counts unavailable. |
+| S12 | Generic failure | Weaker: identical FAILURE hides definite non-admission versus a replayed write. Blind retries overwrite the competitor in either mode. | [Measured](transport-experiments.md#matched-release-measurements): ordinary throughput/tails overlap. Each quota trial hid 2,986 definite refusals as uncertain replies. Keep explicit errors. |
 | S13 | Certificate-mapped tenant | Trusted-loopback reference passes. Optional authentication/renewal/handshake alternative deferred. | No authenticated performance claim. |
 
 ## Closing performance decisions

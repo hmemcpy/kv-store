@@ -1,3 +1,4 @@
+use crate::wire::Wire;
 use std::env;
 use std::io;
 use std::path::PathBuf;
@@ -10,6 +11,7 @@ kv-bench --output NEW_DIRECTORY --variant LABEL BINARY REVISION SYNC_POLICY [--v
                            Default: hot
   --clients N              1..512; default 8
   --idle-clients N         Extra connected but inactive sockets; default 0
+  --tenant-clients ID:COUNT[,ID:COUNT...]  Assign part of --clients to extra tenants (closed only)
   --ops N                  Measured operations per variant per trial; default 10000
   --warmup N               Warmup operations with the same arrival mode; default 1000
   --trials N               Default 4; variant order reverses each trial
@@ -28,6 +30,9 @@ kv-bench --output NEW_DIRECTORY --variant LABEL BINARY REVISION SYNC_POLICY [--v
   --no-server-metrics      Do not pass --metrics-file (for servers without that option)
   --keep-data              Retain each trial's data directory after checking recovery
   --server-arg TOKEN       Append one common server option or value; repeat for each token
+  --variant-arg LABEL TOKEN Append a token only for an already declared variant
+  --variant-wire LABEL resp2|hex-lines  Default: resp2 (both read RESP2 replies)
+  --pipeline-depth N      1..16, default 1; >1 requires closed, read-only load
 ";
 
 #[derive(Debug)]
@@ -36,6 +41,8 @@ pub struct Variant {
     pub binary: PathBuf,
     pub revision: String,
     pub sync: String,
+    pub args: Vec<String>,
+    pub wire: Wire,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +111,9 @@ pub struct Config {
     pub workload: Workload,
     pub clients: usize,
     pub idle_clients: usize,
+    pub tenant_clients: Vec<(u64, usize)>,
+    tenant_listeners: Option<String>,
+    pub pipeline_depth: usize,
     pub ops: u64,
     pub warmup: u64,
     pub trials: usize,
@@ -131,6 +141,42 @@ fn next(args: &mut impl Iterator<Item = String>, flag: &str) -> io::Result<Strin
         .ok_or_else(|| invalid(format!("missing value for {flag}")))
 }
 
+fn server_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> io::Result<String> {
+    let token = next(args, flag)?;
+    let name = token.split('=').next().unwrap_or(&token);
+    if matches!(
+        name,
+        "--data-dir"
+            | "--bind"
+            | "--tenant"
+            | "--tenant-listeners"
+            | "--metrics-file"
+            | "--control-dir"
+    ) {
+        return Err(invalid(format!("the harness owns {token}")));
+    }
+    Ok(token)
+}
+
+fn parse_tenants(text: &str) -> io::Result<Vec<(u64, usize)>> {
+    let mut tenants = Vec::new();
+    for item in text.split(',') {
+        let error = || invalid(format!("invalid extra tenant assignment {item:?}"));
+        let (id, count) = item.split_once(':').ok_or_else(error)?;
+        let id = id.parse::<u64>().map_err(|_| error())?;
+        let count = count.parse::<usize>().map_err(|_| error())?;
+        if id < 2
+            || !(1..=511).contains(&count)
+            || tenants.iter().any(|(other, _)| *other == id)
+            || tenants.len() >= 511
+        {
+            return Err(error());
+        }
+        tenants.push((id, count));
+    }
+    Ok(tenants)
+}
+
 fn number<T: std::str::FromStr>(
     args: &mut impl Iterator<Item = String>,
     flag: &str,
@@ -151,6 +197,8 @@ impl Config {
         let (mut workload, mut open) = (Workload::Hot, false);
         let (mut clients, mut ops, mut warmup, mut trials, mut seed) = (8, 10_000, 1000, 4, 1);
         let mut idle_clients = 0;
+        let mut tenant_clients = Vec::new();
+        let mut pipeline_depth = 1;
         let (mut keys, mut value_bytes, mut write_percent, mut slow_clients) =
             (None, None, None, None);
         let (mut rate, mut burst, mut slow_ms, mut timeout_ms, mut key_bytes) =
@@ -181,27 +229,25 @@ impl Config {
                         binary: PathBuf::from(next(&mut args, &flag)?),
                         revision: next(&mut args, &flag)?,
                         sync: next(&mut args, &flag)?,
+                        args: Vec::new(),
+                        wire: Wire::default(),
                     });
                 }
-                "--server-arg" => {
-                    let token = next(&mut args, &flag)?;
-                    if [
-                        "--data-dir",
-                        "--bind",
-                        "--tenant",
-                        "--metrics-file",
-                        "--control-dir",
-                    ]
-                    .iter()
-                    .any(|name| {
-                        token == *name
-                            || token
-                                .strip_prefix(name)
-                                .is_some_and(|suffix| suffix.starts_with('='))
-                    }) {
-                        return Err(invalid(format!("the harness owns {token}")));
+                "--server-arg" => server_args.push(server_arg(&mut args, &flag)?),
+                "--variant-arg" | "--variant-wire" => {
+                    let label = next(&mut args, &flag)?;
+                    let variant =
+                        variants
+                            .iter_mut()
+                            .find(|v| v.label == label)
+                            .ok_or_else(|| {
+                                invalid(format!("declare variant {label:?} before its arguments"))
+                            })?;
+                    if flag == "--variant-arg" {
+                        variant.args.push(server_arg(&mut args, &flag)?);
+                    } else {
+                        variant.wire = Wire::parse(&next(&mut args, &flag)?)?;
                     }
-                    server_args.push(token);
                 }
                 "--mode" => match next(&mut args, &flag)?.as_str() {
                     "closed" => open = false,
@@ -212,6 +258,8 @@ impl Config {
                 "--profile" => profile = next(&mut args, &flag)?,
                 "--clients" => clients = number(&mut args, &flag)?,
                 "--idle-clients" => idle_clients = number(&mut args, &flag)?,
+                "--tenant-clients" => tenant_clients = parse_tenants(&next(&mut args, &flag)?)?,
+                "--pipeline-depth" => pipeline_depth = number(&mut args, &flag)?,
                 "--ops" => ops = number(&mut args, &flag)?,
                 "--warmup" => warmup = number(&mut args, &flag)?,
                 "--trials" => trials = number(&mut args, &flag)?,
@@ -260,6 +308,32 @@ impl Config {
                 "distinct requires zero prefilled keys and 100% writes; other workloads require prefill",
             ));
         }
+        if !(1..=16).contains(&pipeline_depth)
+            || pipeline_depth > 1 && (open || write_percent != 0 || slow_clients != 0)
+        {
+            return Err(invalid(
+                "pipelining requires depth 1..16 and closed, read-only, non-delayed clients",
+            ));
+        }
+        if !tenant_clients.is_empty()
+            && (open
+                || tenant_clients
+                    .iter()
+                    .map(|(_, clients)| *clients)
+                    .sum::<usize>()
+                    >= clients)
+        {
+            return Err(invalid(
+                "extra tenants require closed load and at least one primary client",
+            ));
+        }
+        let tenant_listeners = (!tenant_clients.is_empty()).then(|| {
+            tenant_clients
+                .iter()
+                .map(|(id, _)| format!("{id}=127.0.0.1:0"))
+                .collect::<Vec<_>>()
+                .join(",")
+        });
         Ok(Some(Self {
             output: output.ok_or_else(|| invalid("--output is required"))?,
             variants,
@@ -271,6 +345,9 @@ impl Config {
             workload,
             clients,
             idle_clients,
+            tenant_clients,
+            tenant_listeners,
+            pipeline_depth,
             ops,
             warmup,
             trials,
@@ -288,6 +365,20 @@ impl Config {
             keep_data,
             server_args,
         }))
+    }
+
+    pub fn server_args<'a>(&'a self, variant: &'a Variant) -> Vec<&'a str> {
+        self.server_args
+            .iter()
+            .chain(&variant.args)
+            .map(String::as_str)
+            .chain(
+                self.tenant_listeners
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(|value| ["--tenant-listeners", value]),
+            )
+            .collect()
     }
 }
 
@@ -308,11 +399,35 @@ mod tests {
         let base = "--output test --variant baseline binary sha sync";
         for extras in [
             "--server-arg --bind=0.0.0.0",
+            "--variant-arg baseline --metrics-file=/tmp/metrics",
+            "--variant-arg absent --experiment",
+            "--variant-wire baseline json",
+            "--pipeline-depth 4 --write-percent 20",
+            "--pipeline-depth 4 --write-percent 0 --mode open",
+            "--tenant-clients 2:4,3:4",
+            "--tenant-clients 2:1,2:1",
+            "--tenant-clients 2:2 --mode open",
             "--workload distinct --write-percent 0",
             "--clients 0",
         ] {
             let arguments = format!("{base} {extras}");
             assert!(Config::parse_args(arguments.split_whitespace().map(str::to_owned)).is_err());
         }
+    }
+
+    #[test]
+    fn scopes_server_tokens_without_changing_common_arguments() -> io::Result<()> {
+        let args = "--output test --variant before server sha sync --variant after server sha sync \
+            --variant-arg after --experiment --server-arg --queue-capacity \
+            --variant-arg before --experiment --variant-arg before mutex \
+            --variant-arg after snapshot --server-arg 32";
+        let config = Config::parse_args(args.split_whitespace().map(str::to_owned))?
+            .ok_or_else(|| invalid("expected a run configuration"))?;
+        let expected =
+            ["mutex", "snapshot"].map(|mode| ["--queue-capacity", "32", "--experiment", mode]);
+        for (variant, args) in config.variants.iter().zip(expected) {
+            assert_eq!(config.server_args(variant), args);
+        }
+        Ok(())
     }
 }

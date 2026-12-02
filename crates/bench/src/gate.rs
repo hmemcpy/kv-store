@@ -1,6 +1,7 @@
+use crate::wire::Wire;
 use crate::{Config, load};
 use kv_persistence_model::{Call, Operation, SetOutcome, check_history};
-use kv_validation::{Client, Reply, Server};
+use kv_validation::{Client, Command, Reply, Server};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -8,14 +9,15 @@ use std::sync::Barrier;
 use std::thread;
 use std::time::Instant;
 
-fn get(client: &mut Client, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    match client.get(key)? {
+fn get(wire: Wire, client: &mut Client, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    match wire.request(client, Command::Get(key.to_vec()))? {
         Reply::Bulk(value) => Ok(value),
         _ => Err(io::Error::other("unexpected history gate GET reply")),
     }
 }
 
 fn session(
+    wire: Wire,
     client: &mut Client,
     key: &[u8],
     value: &[u8],
@@ -25,7 +27,7 @@ fn session(
     // error outcomes are checked separately by the fault-injection validator.
     let now = || u64::try_from(clock.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let invoked = now();
-    if client.set(key, value)? != Reply::Ok {
+    if wire.request(client, Command::Set(key.to_vec(), value.to_vec()))? != Reply::Ok {
         return Err(io::Error::other("history gate SET was not acknowledged"));
     }
     let written = Operation {
@@ -37,7 +39,7 @@ fn session(
         },
     };
     let invoked = now();
-    let read = get(client, key)?;
+    let read = get(wire, client, key)?;
     Ok([
         written,
         Operation {
@@ -48,13 +50,19 @@ fn session(
     ])
 }
 
-pub fn run(config: &Config, binary: &Path, dir: &Path, args: &[&str]) -> kv_validation::Result<()> {
+pub fn run(
+    config: &Config,
+    wire: Wire,
+    binary: &Path,
+    dir: &Path,
+    args: &[&str],
+) -> kv_validation::Result<()> {
     let data = dir.join("data");
     fs::create_dir_all(&data)?;
     let server = Server::start(binary, &data, None, args)?;
     let key = load::key(config, b'h', 0);
     let mut first = Client::connect(server.address(), config.timeout)?;
-    if get(&mut first, &key)?.is_some() {
+    if get(wire, &mut first, &key)?.is_some() {
         return Err(io::Error::other("history gate must start with a missing key").into());
     }
     let clock = Instant::now();
@@ -68,10 +76,10 @@ pub fn run(config: &Config, binary: &Path, dir: &Path, args: &[&str]) -> kv_vali
                 .name("bench-history".into())
                 .spawn_scoped(scope, || {
                     start.wait();
-                    session(&mut second, &key, &two, clock)
+                    session(wire, &mut second, &key, &two, clock)
                 })?;
             start.wait();
-            let main = session(&mut first, &key, &one, clock);
+            let main = session(wire, &mut first, &key, &one, clock);
             let other = worker
                 .join()
                 .map_err(|_| io::Error::other("history client panicked"))?;
@@ -83,12 +91,13 @@ pub fn run(config: &Config, binary: &Path, dir: &Path, args: &[&str]) -> kv_vali
             )
         })?
     } else {
-        Vec::from(session(&mut first, &key, &one, clock)?)
+        Vec::from(session(wire, &mut first, &key, &one, clock)?)
     };
     drop(first);
     server.shutdown()?;
     let restarted = Server::start(binary, &data, None, args)?;
     let recovered = get(
+        wire,
         &mut Client::connect(restarted.address(), config.timeout)?,
         &key,
     )?;

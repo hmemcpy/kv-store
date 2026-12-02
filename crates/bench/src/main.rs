@@ -4,14 +4,32 @@ mod config;
 mod gate;
 mod load;
 mod report;
+mod wire;
 
 use config::{Config, Variant};
 use kv_validation::{Client, Server};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
+
+fn endpoints(config: &Config, server: &Server) -> std::io::Result<Vec<(SocketAddr, usize)>> {
+    let extra_clients = config
+        .tenant_clients
+        .iter()
+        .map(|(_, count)| count)
+        .sum::<usize>();
+    let mut endpoints = vec![(server.address(), config.clients - extra_clients)];
+    for &(tenant, count) in &config.tenant_clients {
+        let address = server.tenant_address(tenant).ok_or_else(|| {
+            std::io::Error::other(format!("server did not announce tenant {tenant}"))
+        })?;
+        endpoints.push((address, count));
+    }
+    Ok(endpoints)
+}
 
 fn trial(
     config: &Config,
@@ -26,7 +44,7 @@ fn trial(
         .ok_or_else(|| config::invalid("output path is not UTF-8"))?;
     fs::create_dir_all(&data)?;
     let binary = fs::canonicalize(&variant.binary)?;
-    let server_args: Vec<_> = config.server_args.iter().map(String::as_str).collect();
+    let server_args = config.server_args(variant);
     let mut measured_args = server_args.clone();
     if config.server_metrics {
         measured_args.extend(["--metrics-file", metrics_path]);
@@ -34,10 +52,17 @@ fn trial(
     let start = Instant::now();
     let server = Server::start(&binary, &data, None, &measured_args)?;
     let startup = start.elapsed();
-    let address = server.address();
-    let (key, value) = load::prefill(config, &mut Client::connect(address, config.timeout)?)?;
+    let addresses = endpoints(config, &server)?;
+    let mut checkpoints = Vec::with_capacity(addresses.len());
+    for &(address, _) in &addresses {
+        checkpoints.push(load::prefill(
+            config,
+            variant.wire,
+            &mut Client::connect(address, config.timeout)?,
+        )?);
+    }
     if config.warmup > 0 {
-        let mut warmup = load::run(config, address, config.warmup, true)?;
+        let mut warmup = load::run(config, variant.wire, &addresses, config.warmup, true)?;
         write!(out, "\twarmup_dir={:?}", dir)?;
         let mut warmup_out = BufWriter::new(File::create(dir.join("warmup.tsv"))?);
         write!(warmup_out, "warmup")?;
@@ -46,7 +71,7 @@ fn trial(
         warmup_out.flush()?;
     }
     let (mut load, resources) = report::measure(server.pid(), || {
-        load::run(config, address, config.ops, false)
+        load::run(config, variant.wire, &addresses, config.ops, false)
     })?;
     server.shutdown()?;
     let disk = report::command("du", &["-sb", &data.to_string_lossy()]);
@@ -58,11 +83,15 @@ fn trial(
     // Don't overwrite the first process's cumulative metrics on restart.
     let restarted = Server::start(&binary, &data, None, &server_args)?;
     let restart = start.elapsed();
-    load::check_checkpoint(
-        &mut Client::connect(restarted.address(), config.timeout)?,
-        &key,
-        &value,
-    )?;
+    for ((address, _), (key, value)) in endpoints(config, &restarted)?.into_iter().zip(checkpoints)
+    {
+        load::check_checkpoint(
+            variant.wire,
+            &mut Client::connect(address, config.timeout)?,
+            &key,
+            &value,
+        )?;
+    }
     restarted.shutdown()?;
     if !config.keep_data {
         fs::remove_dir_all(&data)?;
@@ -118,15 +147,15 @@ fn run(config: Config) -> kv_validation::Result<()> {
         "Unlisted server budgets: variant defaults; verify they match before comparing.\n",
     );
     fs::write(output.join("environment.txt"), details)?;
-    let server_args: Vec<_> = config.server_args.iter().map(String::as_str).collect();
     for variant in &config.variants {
         let path = output.join(format!("gate-{}", variant.label));
         eprintln!("history and restart gate: {}", variant.label);
         gate::run(
             &config,
+            variant.wire,
             &fs::canonicalize(&variant.binary)?,
             &path,
-            &server_args,
+            &config.server_args(variant),
         )?;
     }
 

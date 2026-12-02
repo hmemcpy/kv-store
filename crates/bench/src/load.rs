@@ -1,5 +1,6 @@
 use crate::config::{Config, Mode, Workload};
 use crate::report::Distribution;
+use crate::wire::Wire;
 use kv_validation::{Client, Command, Reply};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -39,13 +40,19 @@ pub fn payload(config: &Config) -> Vec<u8> {
     bytes
 }
 
-pub fn prefill(config: &Config, client: &mut Client) -> io::Result<(Vec<u8>, Vec<u8>)> {
+pub fn prefill(config: &Config, wire: Wire, client: &mut Client) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let value = payload(config);
     for id in 0..config.keys {
-        require_ok(client.set(&key(config, b'k', id), &value)?, "prefill")?;
+        require_ok(
+            wire.request(client, Command::Set(key(config, b'k', id), value.clone()))?,
+            "prefill",
+        )?;
     }
     let checkpoint = key(config, b'c', 0);
-    require_ok(client.set(&checkpoint, &value)?, "restart checkpoint")?;
+    require_ok(
+        wire.request(client, Command::Set(checkpoint.clone(), value.clone()))?,
+        "restart checkpoint",
+    )?;
     Ok((checkpoint, value))
 }
 
@@ -59,8 +66,13 @@ fn require_ok(reply: Reply, operation: &str) -> io::Result<()> {
     }
 }
 
-pub fn check_checkpoint(client: &mut Client, key: &[u8], value: &[u8]) -> io::Result<()> {
-    match client.get(key)? {
+pub fn check_checkpoint(
+    wire: Wire,
+    client: &mut Client,
+    key: &[u8],
+    value: &[u8],
+) -> io::Result<()> {
+    match wire.request(client, Command::Get(key.to_vec()))? {
         Reply::Bulk(Some(bytes)) if bytes == value => Ok(()),
         _ => Err(io::Error::other(
             "acknowledged checkpoint missing or changed after restart",
@@ -105,6 +117,7 @@ struct Clients {
     uncertain: Latencies,
     reply_codes: BTreeMap<String, usize>,
     transport: usize,
+    request_bytes_sent: u64,
 }
 
 impl Clients {
@@ -117,6 +130,7 @@ impl Clients {
             *self.reply_codes.entry(code).or_default() += count;
         }
         self.transport += other.transport;
+        self.request_bytes_sent += other.request_bytes_sent;
     }
 
     fn completed(&self) -> usize {
@@ -126,6 +140,7 @@ impl Clients {
 
 struct Worker<'a> {
     config: &'a Config,
+    wire: Wire,
     address: SocketAddr,
     connection: Option<Client>,
     namespace: u8,
@@ -135,30 +150,48 @@ struct Worker<'a> {
 }
 
 impl Worker<'_> {
-    fn operation(&mut self, arrival: Arrival) {
-        let started = Instant::now();
+    fn operation_key(&self, index: u64) -> (u64, Vec<u8>) {
         let random = mix(self
             .config
             .seed
-            .wrapping_add(arrival.index.wrapping_mul(0x9e3779b97f4a7c15))
+            .wrapping_add(index.wrapping_mul(0x9e3779b97f4a7c15))
             ^ (u64::from(self.namespace) << 56));
         let distinct = self.config.workload == Workload::Distinct;
         let (namespace, id) = if distinct {
-            (self.namespace, arrival.index)
+            (self.namespace, index)
         } else {
             (b'k', random % self.config.keys)
         };
+        (random, key(self.config, namespace, id))
+    }
+
+    fn operation(&mut self, arrival: Arrival) {
+        let started = Instant::now();
+        let (random, key) = self.operation_key(arrival.index);
         let write = mix(random) % 100 < self.config.write_percent;
-        let key = key(self.config, namespace, id);
         for (byte, next) in self.value.iter_mut().take(8).zip(random.to_le_bytes()) {
             *byte = next;
         }
         let response = self.exchange(key, write);
+        self.observe(arrival.scheduled, started, write, response);
+    }
+
+    fn observe(
+        &mut self,
+        scheduled: Instant,
+        started: Instant,
+        write: bool,
+        response: io::Result<Reply>,
+    ) {
         let completed = Instant::now();
         let stats = &mut self.stats;
         let latency = match response {
             Ok(Reply::Ok) if write => &mut stats.set,
-            Ok(Reply::Bulk(Some(value))) if !write && value.len() == self.config.value_bytes => {
+            Ok(Reply::Bulk(Some(value)))
+                if !write
+                    && value.len() == self.config.value_bytes
+                    && (self.config.pipeline_depth == 1 || value == self.value) =>
+            {
                 &mut stats.get
             }
             Ok(Reply::Error(error)) => {
@@ -205,31 +238,65 @@ impl Worker<'_> {
                 &mut stats.uncertain
             }
         };
-        latency.push(arrival.scheduled, started, completed);
+        latency.push(scheduled, started, completed);
     }
 
-    fn exchange(&mut self, key: Vec<u8>, write: bool) -> io::Result<Reply> {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
         if self.connection.is_none() {
             self.connection = Some(Client::connect(self.address, self.config.timeout)?);
         }
-        let client = self
-            .connection
+        self.connection
             .as_mut()
-            .ok_or_else(|| io::Error::other("client missing after connect"))?;
+            .ok_or_else(|| io::Error::other("client missing after connect"))?
+            .send(frame)?;
+        self.stats.request_bytes_sent += frame.len() as u64;
+        Ok(())
+    }
+
+    fn read_reply(&mut self) -> io::Result<Reply> {
+        self.connection
+            .as_mut()
+            .ok_or_else(|| io::Error::other("client disconnected"))?
+            .read_reply()
+    }
+
+    fn exchange(&mut self, key: Vec<u8>, write: bool) -> io::Result<Reply> {
         let command = if write {
             Command::Set(key, std::mem::take(&mut self.value))
         } else {
             Command::Get(key)
         };
-        let frame = command.encode();
+        let frame = self.wire.encode(&command);
         if let Command::Set(_, value) = command {
             self.value = value;
         }
-        client.send(&frame)?;
+        self.send(&frame)?;
         if !self.delay.is_zero() {
             thread::sleep(self.delay);
         }
-        client.read_reply()
+        self.read_reply()
+    }
+
+    fn pipeline(&mut self, indices: impl Iterator<Item = u64>) {
+        let mut remaining = indices.peekable();
+        let mut frame = Vec::new();
+        while remaining.peek().is_some() {
+            let started = Instant::now();
+            frame.clear();
+            let mut count = 0;
+            for id in remaining.by_ref().take(self.config.pipeline_depth) {
+                let (_, key) = self.operation_key(id);
+                frame.extend(self.wire.encode(&Command::Get(key)));
+                count += 1;
+            }
+            let mut sent = self.send(&frame);
+            for _ in 0..count {
+                // All pending requests are independent GETs for the same prefilled bytes.
+                // Sample reply arrivals from batch start without assuming a reply order.
+                let reply = std::mem::replace(&mut sent, Ok(())).and_then(|()| self.read_reply());
+                self.observe(started, started, false, reply);
+            }
+        }
     }
 }
 
@@ -253,7 +320,7 @@ impl Load {
         let completed = c.completed();
         write!(
             out,
-            "\toffered={}\tdispatched={}\taccepted_confirmed={}\tserver_admitted=unavailable\tcompleted={}\trejected={}\tuncertain={}\ttransport_errors={}\tgenerator_no_idle={}\tgenerator_lag_ge_interval={}\telapsed_ns={}\tcompleted_per_s={:.3}\treply_codes={:?}",
+            "\toffered={}\tdispatched={}\taccepted_confirmed={}\tserver_admitted=unavailable\tcompleted={}\trejected={}\tuncertain={}\ttransport_errors={}\trequest_bytes_sent={}\tgenerator_no_idle={}\tgenerator_lag_ge_interval={}\telapsed_ns={}\tcompleted_per_s={:.3}\treply_codes={:?}",
             self.offered,
             self.dispatched,
             completed,
@@ -261,6 +328,7 @@ impl Load {
             c.rejected.service.samples.len(),
             c.uncertain.service.samples.len(),
             c.transport,
+            c.request_bytes_sent,
             self.no_idle,
             self.lag_over_interval,
             self.elapsed.as_nanos(),
@@ -275,14 +343,26 @@ impl Load {
     }
 }
 
-pub fn run(config: &Config, address: SocketAddr, offered: u64, warmup: bool) -> io::Result<Load> {
+pub fn run(
+    config: &Config,
+    wire: Wire,
+    endpoints: &[(SocketAddr, usize)],
+    offered: u64,
+    warmup: bool,
+) -> io::Result<Load> {
     let namespace = if warmup { WARMUP } else { MEASURED };
     let open = config.mode != Mode::Closed;
     let checkpoint_key = key(config, b'c', 0);
+    let (primary, _) = endpoints
+        .first()
+        .ok_or_else(|| io::Error::other("missing primary endpoint"))?;
     let mut idle_clients = Vec::with_capacity(config.idle_clients);
     for _ in 0..config.idle_clients {
-        let mut client = Client::connect(address, config.timeout)?;
-        if !matches!(client.get(&checkpoint_key)?, Reply::Bulk(Some(_))) {
+        let mut client = Client::connect(*primary, config.timeout)?;
+        if !matches!(
+            wire.request(&mut client, Command::Get(checkpoint_key.clone()))?,
+            Reply::Bulk(Some(_))
+        ) {
             return Err(io::Error::other(
                 "idle connection could not read checkpoint",
             ));
@@ -293,7 +373,11 @@ pub fn run(config: &Config, address: SocketAddr, offered: u64, warmup: bool) -> 
         let (idle, ready) = mpsc::sync_channel::<usize>(config.clients);
         let mut senders = Vec::with_capacity(config.clients);
         let mut handles = Vec::with_capacity(config.clients);
-        for id in 0..config.clients {
+        for (id, address) in endpoints
+            .iter()
+            .flat_map(|&(address, clients)| std::iter::repeat_n(address, clients))
+            .enumerate()
+        {
             if open {
                 idle.try_send(id)
                     .map_err(|_| io::Error::other("could not reserve initial client slot"))?;
@@ -303,6 +387,7 @@ pub fn run(config: &Config, address: SocketAddr, offered: u64, warmup: bool) -> 
             senders.push(tx);
             let mut worker = Worker {
                 config,
+                wire,
                 address,
                 namespace,
                 connection: Some(Client::connect(address, config.timeout)?),
@@ -326,11 +411,16 @@ pub fn run(config: &Config, address: SocketAddr, offered: u64, warmup: bool) -> 
                                 }
                             }
                         } else if jobs.recv().is_ok() {
-                            for index in (id as u64..offered).step_by(config.clients) {
-                                worker.operation(Arrival {
-                                    index,
-                                    scheduled: Instant::now(),
-                                });
+                            let indices = (id as u64..offered).step_by(config.clients);
+                            if config.pipeline_depth > 1 {
+                                worker.pipeline(indices);
+                            } else {
+                                for index in indices {
+                                    worker.operation(Arrival {
+                                        index,
+                                        scheduled: Instant::now(),
+                                    });
+                                }
                             }
                         }
                         worker.stats
@@ -400,7 +490,10 @@ pub fn run(config: &Config, address: SocketAddr, offered: u64, warmup: bool) -> 
         }
         load.elapsed = start.elapsed();
         for client in &mut idle_clients {
-            if !matches!(client.get(&checkpoint_key)?, Reply::Bulk(Some(_))) {
+            if !matches!(
+                wire.request(client, Command::Get(checkpoint_key.clone()))?,
+                Reply::Bulk(Some(_))
+            ) {
                 return Err(io::Error::other(
                     "idle connection did not survive the load phase",
                 ));
