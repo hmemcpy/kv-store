@@ -75,6 +75,10 @@ Each tenant has a `HashMap<Key, Arc<Value>>` behind an `RwLock`: several readers
 
 **Why a hash map and read/write lock?** GET needs exact-key lookup, not sorted traversal. The tree and finer-locking trials did not show a clear general win. Replacing the read/write lock with a mutex raised GET p99 by 84% at 64 read-heavy clients. Copying the whole map on updates also hurt latency; that does not rule out persistent trees, which share parts of their structure. [Map comparisons][core-study]. Here and below, p99 is the time within which 99% of measured requests finished.
 
+**Is the hash table what limits reads?** No. A lookup takes 0.25 microseconds when the table is in cache and 0.7 on a cold table of one million keys. What stops reads from scaling is what every GET shares: the read lock and the byte counter. Each is one cache line that every thread must hold in turn. With no lock or counter, the same table did 32.4 million lookups per second on 8 threads. With the lock and the counter it did 1.9 million, however many threads ran. Splitting both into 64 pieces did 12.5 million, and a pointer to an immutable map did 26.8 million. This matters only once the socket path can deliver more than about 1.9 million GETs per process. The test machine reached 1.0 million. Published results also put a hash table first for exact-key lookups. The [Adaptive Radix Tree][art-paper] matches one and adds sorted order. The [Masstree][masstree-paper] authors measured a hash table at 2.5 times Masstree's throughput for point lookups. [Read paths][throughput-study].
+
+**How much memory does a small entry take?** About 170 bytes for a 12-byte key with a 16-byte value, 6 times the payload. Each key and each value is a separate heap allocation. A table that keeps small keys and values inside its own slots could cut that by about 3 times. That is an estimate; nothing was built. [Memory per entry][throughput-study].
+
 **Why boxed bytes?** A boxed slice has no spare-capacity field. On x86-64, each wrapper fell from 24 to 16 bytes; sampled peak memory fell 5.8% with 65,536 small entries. The tests did not establish a general throughput improvement. Maps and I/O buffers still need mutation. [Immutability study][immutability-study].
 
 **What do the types guarantee?** They preserve checked lengths, valid command shapes, and ownership of byte charges. They do not prove that a disk sync succeeded. The writer's control flow and I/O results enforce that order. Moving checks out of the types showed no stable speed benefit. [Type-boundary comparison][comparison-study].
@@ -97,9 +101,15 @@ The central ordering is in [`Writer::process`](../crates/kv-store/src/writer.rs)
 
 **Why not wait to fill a batch?** Waiting 2 ms increased SET p99 in sparse, burst, and sustained tests. Syncing every SET helped sparse traffic but hurt busier workloads. Taking only already-waiting work shares sync costs without adding a timer delay. [Batching trials][core-study].
 
+**Do SETs pipelined on one connection share a sync?** Not today. The worker waits for each SET to complete before it decodes the next command. A client that sends several SETs before reading any replies therefore gets one sync per SET. A trace of two SETs sent together shows two syncs in series, 1.26 ms in all, while three GETs sent the same way were answered within 34 microseconds. On one connection, 16 SETs sent together took 7.6 to 7.8 ms and 16 GETs took 0.20 ms. The worker could submit every SET it has already received, wait once, and then reply in request order. A prototype of that change passed the 17 scenarios on both servers and brought 16 SETs to about 1.0 ms and 64 to about 1.4 ms. It changes what a pipelining client can see, so it is not made. The [note below](#let-sets-pipelined-on-one-connection-share-one-sync) gives the details. [Pipelining trace][throughput-study].
+
 **Would a custom queue or combining repeated keys help?** Neither gave a reliable improvement large enough to justify more code. The standard bounded channel and ordered map updates remain. [Queue and publication trials][core-study].
 
 **Could OK come before sync?** That would change the promise: a successful reply could describe data lost in a crash. The faster early-OK experiment therefore was not an acceptable optimization. The same rule applies to GET visibility: unsynced values stay out of the map. [Durability comparison][comparison-study].
+
+**What does one sync cost?** About 406 microseconds on the test machine for a small record, against 0.7 microseconds for the append alone. The cost depends on how the file grows. A sync into a file that already has its final size took 100 microseconds, 4 times less, because ext4 must also save the new length and the new blocks of a file that just grew. With 64 records per sync the gap is 518 against 129 microseconds. [PostgreSQL][postgresql-wal] fills new write-ahead log files with zeros for this reason. The store keeps one file that grows. Fixed-size pieces would need zeros to mark the end of the log, new rules for a half-written record inside a file, and a hand-off to every new piece. [Sync methods][throughput-study].
+
+**Would a memory-mapped file make syncs cheaper?** No. A store through a mapping, made durable with `msync`, cost about the same as `write` plus `fdatasync` on a file that grows: 443 against 455 microseconds for 4 KiB records. For 1 MiB records it cost more, 1,851 against 1,452 microseconds. What matters is whether the file grows, not which call is used. `fallocate` is no shortcut either: 427 microseconds for 4 KiB records, against 108 for a file that already has its size. A disk error under a mapping also raises a signal instead of returning an error, and the store relies on returning an error. [SQLite][sqlite-mmap] keeps memory-mapped I/O off by default for the same reason. [Sync methods][throughput-study].
 
 **Can one connection run commands concurrently?** No. The worker waits for SET completion before handling the next command. A tested version without that wait let a pipelined GET return the old value before the preceding SET's OK. An async transport does not remove this ordering requirement. [Session-order comparison][transport-study].
 
@@ -112,6 +122,8 @@ During a SET's sync, GET can return the previous committed value. A slow client 
 ### Alternatives considered: reads
 
 **Why not one command loop? Are reads lock-free?** A command loop is simpler, but a synchronous disk wait also stops reads. The paused-sync experiment demonstrated this, and normal read-heavy tests showed higher GET latency. Separate reads avoid that wait, but they can still wait for a map write lock during publication or growth. [Read-path comparison][core-study].
+
+**Where does a GET's time go?** Mostly into the kernel. At low load the server spent 3.7 microseconds in its own code and 16.7 in the kernel per GET, for a 37 microsecond round trip. One GET makes four kernel calls: two to re-set socket timeouts, one to read, and one to write. A pipelined GET still makes two, because each reply is its own write. The map lookup is 0.25 microseconds of that. Under heavy load the server spends 5 to 6.5 microseconds per GET and reaches 0.83 to 1.0 million GETs per second on four cores. Sending a batch's replies in one call, and setting the timeout only when it changes, would remove most of these calls. That is not tried. [GET cost][throughput-study].
 
 **Why share values instead of copying under the lock?** Copying 1 MiB under the read lock increased measured lock hold time from 0.39 to 143 microseconds per GET. Sharing avoids copying under the lock, at the cost of reference counting and retaining old values. The reply encoder still copies after releasing the lock. The tests did not establish where tiny copies become cheaper. [Value-sharing trials][core-study].
 
@@ -153,6 +165,8 @@ Recovery retains all valid records even when current limits are lower. It builds
 **Why two checksums and a lock?** One checksum protects lengths before allocation; the other checks the full record. The lock prevents two cooperating servers from owning the same directory. Removing these checks allowed damaged data or competing owners in the fault tests. [Storage comparisons][comparison-study].
 
 **Are checksums cheap?** Not always. Removing them cut whole-process CPU per completion by about 65.8% for large values, but allowed corruption through. That measures the whole process, not checksum time alone. A faster checksum implementation could preserve detection; removing checks cannot. [Checksum trials][storage-study].
+
+**How much faster could the same checksum be?** Up to about 60 times. The store's CRC-32C handles one byte at a time and ran at 0.50 GB/s on the test machine. The same code 8 bytes at a time, still safe Rust with no dependency, ran at 1.96 GB/s. The `crc32c` crate, which uses a processor instruction and unsafe code inside, ran at 30 GB/s. All three return the same value for the format's test vector and for 2,000 random buffers, so the file format would not change. The gain is for large values only. The checksum is about 85% of the server's own CPU on a 256 KiB SET. Replaying a 500 MiB log of 256 KiB records took 1.38 seconds; the faster code took 0.56 and 0.28 seconds. A log of small records gains nothing: 4 million of them replayed in 2.0 to 2.3 seconds with any of the three, or with no checksum at all, because the time goes to allocation, hashing, and map inserts. [Checksum speed][throughput-study].
 
 **Why sync after replay?** A killed process can leave complete but unsynced records in the OS cache. Recovery syncs those records before exposing them to clients. It also syncs a repaired tail before accepting another append. [Recovery model and limits](persistence-model.md).
 
@@ -206,12 +220,16 @@ These defaults are tuning choices, not proven optimal sizes. They do not cap tot
 
 **Where does throughput stop scaling?** The writer eventually spends all its time appending, syncing, and publishing. More clients then add waiting or rejection. Bigger batches reduce sync cost per record but can hold the map lock longer. Some high-rate trials exhausted the load generator, so they do not establish server capacity. [Load measurements][sizing-study].
 
+**Would VRAM help?** No. A lookup already takes 0.25 microseconds. A request waits tens of microseconds for the kernel and hundreds for a sync. Moving the lookup to a GPU would add a bus crossing and a program launch for every batch. Published GPU key-value stores batch requests to pay for that; [MemcachedGPU][memcached-gpu] used about 512 per batch. GPU memory also forgets on a reset, so the log would stay on disk. Nothing was measured: the test machine has no GPU. [Limits][throughput-study].
+
 <details>
 <summary>Optional Tokio transport</summary>
 
 Tokio is implemented but excluded from the default build and demo. Its [entry point](../crates/tokio-server/src/main.rs) delegates to a private [transport](../crates/tokio-server/src/transport.rs). It shares the engine, decoder, limits, and recovery. Recovery and shutdown run outside the async runtime; writes sync on the dedicated writer thread.
 
 **Did it help?** The clear benefit was fewer threads: about 132 blocking threads versus 11 Tokio threads with 128 idle sockets and a probe. Hot-load throughput ranges overlapped. Both transports run the same correctness checks. [Transport comparison][tokio-study].
+
+**Is it slower on GETs under load?** On the newer test machine it was. At 256 connections the Tokio server served 0.29 million GETs per second and used 13.7 microseconds of CPU per GET. The blocking server served 0.92 million with 6.4 microseconds. Both reached 0.13 to 0.14 million SETs per second. Each cell ran once for 4 seconds, and the load generator shared the four cores. This needs a matched run before anyone acts on it. [Transport load][throughput-study].
 
 </details>
 
@@ -222,6 +240,8 @@ Tokio is implemented but excluded from the default build and demo. Its [entry po
 **Do the tests prove durability?** They check ordering and recovery under stated assumptions. Process kills leave the OS cache intact. The [independent persistence model](../tests/persistence-model/src/persistence.rs) explores possible surviving bytes but does not emulate a real filesystem. The `sync-order` scenario intercepts the server's sync calls through a preload shim: it checks sync before OK, publication after sync, the startup syncs, and one injected sync failure on both transports. None of this certifies physical power-loss behavior. [Coverage and gaps](validation.md).
 
 **How reliable are the performance comparisons?** They paired alternatives on the same host, varied run order, and used noise controls. Weak latency samples and overloaded generators were not treated as capacity evidence. Results apply to their recorded revisions and workloads, not every machine or this later binary. [Method][sizing-study] and [comparison record][comparison-study].
+
+**How were the newer numbers measured?** In December 2026, with small tools outside the maintained code, on one VM with four cores and one virtual disk. The load generator shared the CPUs with the server. Most cells ran once for 4 seconds. Sync timings are medians over five runs. The tools, their raw output, and the prototype are kept in Git history and are not part of the maintained tree. They show which part of a request costs what on that machine, not what another machine will do. [Throughput record][throughput-study].
 
 **Why keep tests but not benchmarks?** Correctness tests protect supported behavior. Benchmarks answered design questions; their code and measurements remain in Git history. A metrics exporter was also omitted. Removing its instrumentation gave no repeatable speedup, so the reason is scope rather than a performance claim. [Instrumentation comparison][instrumentation-study].
 
@@ -250,6 +270,14 @@ Today `--max-request-bytes` accepts 4 bytes and up, and `--inflight-bytes` accep
 **The change.** Refuse both options at startup when they are below the framed size of a GET with an empty key. Compute that size with `kv_protocol::encoded_len`, so that it cannot drift from the codec.
 
 **The check.** Add `--max-request-bytes 18` and `--inflight-bytes 18` to the settings that the `configuration` scenario refuses. For each option, start the server with 19 bytes and check that a GET with an empty key is answered. Add an engine test in `tests/kv-store/engine.rs`. `Engine::start` must refuse a `Config` that was parsed without validation and holds 18 bytes, with `InvalidInput`, and it must leave the data directory empty. `read_leases_keep_old_bytes_charged_until_released` starts with a 12-byte in-flight budget. It then needs 19 bytes, and its reservation grows from 2 bytes to 10.
+
+### Let SETs pipelined on one connection share one sync
+
+Today a connection waits for each SET to complete before it decodes its next command. A client that sends 16 SETs before reading any replies waits for 16 syncs, about 7.8 ms on the test machine. A prototype of the change below passed the existing 17 scenarios on both servers and brought that to about 1.0 ms. It changes two things a client can see. A later SET in the same pipeline can answer BUSY when the queue is full, where it used to wait its turn. At shutdown, every SET already received is completed and answered, where only the one being processed was before.
+
+**The change.** After a SET is submitted, keep decoding while complete frames are already in the connection's buffer. Submit each SET at once. Stop at the first frame that is not a SET, at the first refused SET, and at a frame that is only partly arrived. Then wait for every submitted SET, in request order, and reply in that order. A GET that ends the group runs after it. A partly arrived frame keeps its decoder and its deadline and starts the next request, so a slow sender cannot hold back earlier replies. The first frame of a request is still read from the socket as today. The change belongs in both connection loops, with a small shared helper in the decoder. `docs/design.md` says a worker waits for SET completion before handling the next command, so that sentence must change. Each reply keeps its own write and its own deadline.
+
+**The check.** Add a `pipeline-sync` scenario to the validator. With the existing sync shim holding each sync, send 16 SETs in one write and read 16 `+OK`. The shim log must show one append and one fdatasync before the first `+OK`, and no second sync. Send SET, SET, GET on one key in one write and expect `+OK`, `+OK`, and the second value. Send a SET and half of the next frame; the first `+OK` must arrive before the rest is sent. With a one-slot queue and the writer inside a held sync, a pipeline of two SETs must answer `+OK` then `-ERR BUSY`, and the refused key must stay absent after restart. Start a shutdown while a 16-SET pipeline is inside its first sync; all 16 replies must be `+OK` and all 16 values must be durable after restart. A scratch script ran these cases on both servers with the prototype, and they passed. The scenario itself is not written. The patch and the script are in the [throughput record][throughput-study].
 
 ### Correct five statements in the docs
 
@@ -292,3 +320,9 @@ The PDF's “What your design should cover” headings map to these sections:
 [sizing-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/benchmarks.md
 [tokio-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/tokio-comparison.md
 [instrumentation-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/instrumentation-overhead.md
+[throughput-study]: https://github.com/hmemcpy/kv-store/blob/539ea658af2f9fb808ae28c5128cb13e0b2a90a7/docs/results/throughput-exploration/README.md
+[art-paper]: https://www.db.in.tum.de/~leis/papers/ART.pdf
+[masstree-paper]: https://dl.acm.org/doi/10.1145/2168836.2168855
+[postgresql-wal]: https://www.postgresql.org/docs/current/runtime-config-wal.html
+[sqlite-mmap]: https://sqlite.org/mmap.html
+[memcached-gpu]: https://research.nvidia.com/sites/default/files/pubs/2016-10_MemcachedGPU%3A-Scaling-up-Scale-out//hetherington.socc2015.pdf
