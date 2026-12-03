@@ -14,5 +14,6 @@ Questions and answers by topic in the [server architecture](architecture.md). It
 | Why omit compaction and rollover? What does unbounded log growth cost? How would offline maintenance work? | [Compaction and log growth](architecture.md#7-compaction) |
 | Did defaults hold up? Where does throughput stop scaling? Did Tokio help? | [Performance and limits](architecture.md#8-resource-limits) |
 | Which tradeoffs do the results support? Why keep correctness tests but not benchmarks? What remains unverified? | [Evidence and open questions](architecture.md#validation) |
+| Which changes were built, then set aside? What would each change do, and how would it be checked? | [Improvement considerations](architecture.md#improvement-considerations) |
 
 Each answer links to the relevant evidence in Git history. Measurements apply to those revisions and workloads, not to every machine or later implementation. [Validation coverage](validation.md) states the maintained correctness checks and their gaps.

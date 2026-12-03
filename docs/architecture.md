@@ -227,6 +227,38 @@ Tokio is implemented but excluded from the default build and demo. Its [entry po
 
 **What remains before real deployment?** Test the actual storage device, cold-cache replay, load, and memory use. Add backup/restore procedures and authentication before untrusted access. Replication needs a new acknowledgement contract. Datasets beyond RAM need a different storage path.
 
+## Improvement considerations
+
+These changes are not implemented. Each one was built and tested, then set aside because it falls outside the scope of the assignment. Each note gives the behavior today, the change, and the check, so the work can be picked up later.
+
+### Wait out a shortage of file descriptors
+
+Today a shortage of file descriptors loses connections. When `accept` fails because no descriptor is free, both servers stop serving, close every open connection, and exit with status 1. The Tokio server fails this way, because it uses one descriptor per connection. On Linux, one allowed 256 descriptors exited after 245 connections. The blocking server uses two per connection, so it fails in one of two ways. With no descriptor free, it stops the same way. One allowed 257 descriptors exited after 124 connections. With exactly one free, it fails while it copies the socket of the new connection. It then closes that connection and prints one error line per attempt, and its other connections keep working. One allowed 256 descriptors served 124 connections and then closed each new one.
+
+**The change.** Treat the two errors that mean no descriptor is free, `EMFILE` and `ENFILE`, as a reason to wait, not to stop. Sleep 50 milliseconds, then accept again. The blocking server does the same when the copy fails. Connections already admitted keep working, and the next connection stays queued in the listener. Report the shortage on stderr at most once every five seconds, and again after a connection is admitted. The standard library has no error kind for these two errors, so match them by number: 24 and 23 on Linux, macOS, and the BSDs. Keep the shared logic in `kv-store`, because both servers need it.
+
+**The check.** Add a `descriptor-limit` scenario to the validator. It runs each server through a Bash wrapper that lowers the limit with `ulimit -n`, with `--max-connections 2000`. It tries two limits one apart, so that the blocking server fails at `accept` with one of them and at the copy with the other. Limits of 23 and 24 worked in a Linux orb. The wrapper sets `TOKIO_WORKER_THREADS=2`, so that the Tokio runtime uses the same number of descriptors on every machine.
+
+The scenario passes when at least five connections past the limit are closed or left unanswered for 300 milliseconds, and the admitted ones still answer. Closing some connections lets new ones in. Shutdown stays orderly, a write made under the limit survives a restart, and the log shows the shortage once or twice. The scenario needs Unix and Bash and reports an error elsewhere. A unit test in `tests/kv-store/engine.rs` checks the error match. Errors 24 and 23 are a shortage. `EBADF`, `EINTR`, `EAGAIN`, and `ECONNABORTED` are not.
+
+`--max-connections` is not compared with the descriptor limit of the process. That check belongs with this change.
+
+### Refuse byte limits that cannot fit a command
+
+Today `--max-request-bytes` accepts 4 bytes and up, and `--inflight-bytes` accepts 1 byte and up. The smallest request is a GET with an empty key, which takes 19 bytes on the wire. Below that, the server starts, answers `-ERR TOO_LARGE` or `-ERR BUSY` to every command, and closes the connection. A request limit from 4 to 18 bytes gives `TOO_LARGE`. An in-flight limit from 1 to 18 bytes gives `BUSY`.
+
+**The change.** Refuse both options at startup when they are below the framed size of a GET with an empty key. Compute that size with `kv_protocol::encoded_len`, so that it cannot drift from the codec.
+
+**The check.** Add `--max-request-bytes 18` and `--inflight-bytes 18` to the settings that the `configuration` scenario refuses. For each option, start the server with 19 bytes and check that a GET with an empty key is answered. Add an engine test in `tests/kv-store/engine.rs`. `Engine::start` must refuse a `Config` that was parsed without validation and holds 18 bytes, with `InvalidInput`, and it must leave the data directory empty. `read_leases_keep_old_bytes_charged_until_released` starts with a 12-byte in-flight budget. It then needs 19 bytes, and its reservation grows from 2 bytes to 10.
+
+### Correct five statements in the docs
+
+- `docs/validation.md` says that `Server::start` exposes the PID. Remove the PID. The harness exposes only the address.
+- `AGENTS.md` records approval of clap and anyhow for the console only. Both servers also use them at their entry points, and `kv-protocol` uses Serde. The owner approved clap, anyhow, and Serde for these uses during implementation. `serde_bytes` was the implementer's choice and has no separate approval on record. Bring the record up to date.
+- Recovery refuses a last record that has its full length but damaged content, which a power loss can cause. No doc describes the manual repair. Add it to `docs/storage-format.md`, link to it from `docs/design.md`, and name the case under coverage limits in `docs/validation.md`. The repair has five steps. Stop every server that uses the directory. Copy the directory aside. Find the last record whose two checksums pass. With the owner's agreement, truncate the file to that boundary, because the removed records may have been acknowledged. Start the server, which syncs the repaired file before it serves.
+- `SIGTERM` and `SIGINT` end the server at once, without a drain. No doc says so. Add to `docs/interfaces.md` that a supervisor which wants a drain must own the server's stdin and send `shutdown`.
+- `docs/interfaces.md` says that runtime failures exit with status 1. A failed append or sync is not treated as one. It disables later writes, reads continue, and a later orderly shutdown exits with status 0. Say so.
+
 ## Coverage map to the PDF
 
 The PDF's “What your design should cover” headings map to these sections:

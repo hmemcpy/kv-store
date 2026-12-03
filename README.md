@@ -19,7 +19,7 @@ The AOF grows without a cap. There is no compaction, rollover, format migration,
 
 ## Documentation
 
-- [Architecture](docs/architecture.md): contracts, ownership, request paths, recovery, compaction, and limits, with inline reviewer questions and assignment quotes.
+- [Architecture](docs/architecture.md): contracts, ownership, request paths, recovery, compaction, limits, and improvement considerations, with inline reviewer questions and assignment quotes.
 - [Expectations vs reality](docs/expectations-vs-reality.md): questions indexed by design topic.
 - [Design specification](docs/design.md): invariants and correctness requirements.
 - [Validation coverage](docs/validation.md): checks and their limits.
