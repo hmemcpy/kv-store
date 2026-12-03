@@ -3,6 +3,7 @@
 mod admission;
 mod durability;
 mod storage;
+mod sync;
 
 use kv_validation::{Client, Command, Reply, Result, Server, TestDir};
 use std::fmt::Debug;
@@ -23,6 +24,7 @@ const SCENARIOS: &[Scenario] = &[
     ("ownership", durability::ownership),
     ("process-crash", durability::process_crash),
     ("io-failures", durability::io_failures),
+    ("sync-order", sync::sync_order),
     ("graceful-shutdown", durability::graceful_shutdown),
     ("corruption-and-truncation", storage::corruption),
     ("recovery-and-limits", storage::recovery_limits),

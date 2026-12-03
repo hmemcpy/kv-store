@@ -51,6 +51,7 @@ impl Server {
         binary: &Path,
         data: &Path,
         args: &[&str],
+        env: &[(&str, &str)],
     ) -> Result<(Self, Receiver<io::Result<String>>)> {
         let mut command = Command::new(binary);
         command.arg("--data-dir").arg(data);
@@ -62,6 +63,7 @@ impl Server {
         }
         command
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -102,7 +104,28 @@ impl Server {
         args: &[&str],
         timeout: Duration,
     ) -> Result<Self> {
-        let (mut server, stdout) = Self::spawn(binary, data, args)?;
+        let (server, stdout) = Self::spawn(binary, data, args, &[])?;
+        Self::ready(server, stdout, timeout)
+    }
+
+    /// Add environment variables for the server process, for scenarios that
+    /// run it under a preload shim.
+    pub fn start_with_env(
+        binary: &Path,
+        data: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Self> {
+        let (server, stdout) = Self::spawn(binary, data, args, env)?;
+        Self::ready(server, stdout, PROCESS_TIMEOUT)
+    }
+
+    /// Wait for the readiness line and keep the address it announces.
+    fn ready(
+        mut server: Self,
+        stdout: Receiver<io::Result<String>>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let line = stdout.recv_timeout(timeout)??;
         let address: SocketAddr = line
             .trim_end()
@@ -117,7 +140,7 @@ impl Server {
     }
 
     pub fn expect_refusal(binary: &Path, data: &Path, args: &[&str]) -> Result<()> {
-        let (mut server, stdout) = Self::spawn(binary, data, args)?;
+        let (mut server, stdout) = Self::spawn(binary, data, args, &[])?;
         let line = stdout.recv_timeout(PROCESS_TIMEOUT)??;
         if !line.is_empty() {
             return Err(format!("expected refusal without readiness, got {line:?}").into());

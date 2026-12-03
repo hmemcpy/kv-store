@@ -58,7 +58,7 @@ The checker searches all possible orders consistent with the intervals, memoizin
 
 ## Connect these checks to the real server
 
-The model's boundaries must correspond to actual system-call and publication ordering. [Subprocess validation](validation.md) covers recovery, process kill, partial-write failure, and append history. It does not inject failures at every boundary below. Current binaries have no fault hooks.
+The model's boundaries must correspond to actual system-call and publication ordering. [Subprocess validation](validation.md) covers recovery, process kill, partial-write failure, and append history. Through a preload shim it also checks the sync calls before OK and one failed sync. It does not inject failures at every boundary below. Current binaries have no fault hooks.
 
 | Boundary | Required implementation order |
 | --- | --- |

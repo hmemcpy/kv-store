@@ -32,7 +32,7 @@ GitHub hosts the repository only; there is no CI or GitHub Actions compute. Run 
 bash scripts/check.sh
 ```
 
-This checks formatting, compilation, Clippy, Rust tests, and 16 subprocess scenarios against each server, including Tokio. See [validation coverage and limits](docs/validation.md). Restart tests and the independent persistence model do not certify physical power-loss behavior.
+This checks formatting, compilation, Clippy, Rust tests, and 17 subprocess scenarios against each server, including Tokio. See [validation coverage and limits](docs/validation.md). Restart tests and the independent persistence model do not certify physical power-loss behavior.
 
 ## End-to-end demo (blocking server)
 
