@@ -1,0 +1,15 @@
+| strategy | record bytes | records per sync | p50 us | p99 us | max us | mean us | records/s, serial |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| append, no sync | 65536 | 1 | 26.7 | 64.2 | 95.5 | 28.7 | 34872 |
+| append + fdatasync | 65536 | 1 | 527.6 | 723.4 | 2860.9 | 533.3 | 1875 |
+| append + fsync | 65536 | 1 | 512.4 | 656.3 | 1132.0 | 512.9 | 1950 |
+| append + fdatasync, 8 per sync | 65536 | 8 | 1018.5 | 1693.9 | 4371.1 | 1089.7 | 7341 |
+| append + fdatasync, 64 per sync | 65536 | 64 | 5090.0 | 104259.0 | 255125.8 | 6372.7 | 10043 |
+| append, O_DSYNC | 65536 | 1 | 508.2 | 916.2 | 13989.4 | 542.9 | 1842 |
+| append, O_DIRECT|O_DSYNC | 65536 | 1 | 417.4 | 929.2 | 8958.3 | 439.0 | 2278 |
+| fixed-size pwrite + fdatasync | 65536 | 1 | 139.8 | 224.4 | 597.0 | 144.2 | 6935 |
+| fixed-size pwrite, O_DSYNC | 65536 | 1 | 137.1 | 248.1 | 445.9 | 143.0 | 6991 |
+| fallocate pwrite + fdatasync | 65536 | 1 | 445.0 | 802.8 | 6048.2 | 461.4 | 2167 |
+| mmap store, no msync | 65536 | 1 | 23.4 | 128.5 | 567.4 | 39.6 | 25253 |
+| mmap store + msync, growing file | 65536 | 1 | 530.5 | 809.8 | 4324.5 | 544.6 | 1836 |
+| mmap store + msync, fixed-size file | 65536 | 1 | 154.2 | 201.9 | 387.1 | 155.0 | 6450 |

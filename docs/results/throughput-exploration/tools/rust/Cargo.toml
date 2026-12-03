@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "kvexplore"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+arc-swap = "1.9.5"
+crc32c = "0.6"
+kv-store = { path = "../../../crates/kv-store" }
+
+[profile.release]
+debug = 1

@@ -1,0 +1,15 @@
+# One connection, 16-byte values. Each row sends DEPTH SETs in one write, then reads DEPTH replies. p50 per batch.
+| server | depth | SETs per second | p50 per batch us |
+| --- | ---: | ---: | ---: |
+| original kv-server | 1 | 1,721 | 569.9 |
+| original kv-server | 16 | 2,012 | 7,836.1 |
+| original kv-server | 64 | 2,176 | 29,569.9 |
+| prototype kv-server | 1 | 1,944 | 504.7 |
+| prototype kv-server | 16 | 15,812 | 1,013.0 |
+| prototype kv-server | 64 | 46,128 | 1,361.9 |
+| original kv-tokio-server | 1 | 1,868 | 530.0 |
+| original kv-tokio-server | 16 | 2,044 | 7,720.2 |
+| original kv-tokio-server | 64 | 2,064 | 31,277.0 |
+| prototype kv-tokio-server | 1 | 1,820 | 546.0 |
+| prototype kv-tokio-server | 16 | 17,684 | 966.7 |
+| prototype kv-tokio-server | 64 | 48,144 | 1,318.5 |

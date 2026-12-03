@@ -1,0 +1,7 @@
+| call | calls made | calls per second, one thread | microseconds per call |
+| --- | ---: | ---: | ---: |
+| getpid (cheapest call) | 20000000 | 11700529 | 0.09 |
+| write 64 bytes to /dev/null | 500000 | 10471947 | 0.10 |
+| setsockopt socket send timeout | 1000000 | 6003925 | 0.17 |
+| send, then recv, on a socket pair (two calls per round) | 200000 | 1598435 | 0.63 |
+| futex wake with no waiter | 1000000 | 7640297 | 0.13 |

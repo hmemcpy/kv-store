@@ -1,0 +1,6 @@
+| log | checksum | replay time | MB/s | live keys |
+| --- | --- | ---: | ---: | ---: |
+| 500 MiB | no checksum, the floor | 0.26 s | 2026 | 2000 |
+| 500 MiB | store today, one byte at a time | 1.38 s | 380 | 2000 |
+| 500 MiB | eight bytes at a time, safe Rust | 0.56 s | 931 | 2000 |
+| 500 MiB | crc32c crate, CPU instruction | 0.28 s | 1881 | 2000 |

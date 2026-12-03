@@ -1,0 +1,25 @@
+
+## Digest check
+- store today: byte at a time: CRC32C("123456789") = 0xe3069283 matches the format's test vector
+- same checksum, 8 bytes at a time: CRC32C("123456789") = 0xe3069283 matches the format's test vector
+- crc32c crate: CPU instruction: CRC32C("123456789") = 0xe3069283 matches the format's test vector
+- random buffers and split points checked: 0 mismatches
+
+## Speed on one CPU
+| implementation | buffer | GB/s | time per 256 KiB record | time per 1 MiB record |
+| --- | ---: | ---: | ---: | ---: |
+| store today: byte at a time | 64 B | 0.75 | 0.352 ms | 1.407 ms |
+| store today: byte at a time | 4096 B | 0.49 | 0.534 ms | 2.134 ms |
+| store today: byte at a time | 65536 B | 0.50 | 0.526 ms | 2.105 ms |
+| store today: byte at a time | 262144 B | 0.49 | 0.531 ms | 2.122 ms |
+| store today: byte at a time | 1 MiB | 0.50 | 0.524 ms | 2.097 ms |
+| same checksum, 8 bytes at a time | 64 B | 3.68 | 0.071 ms | 0.285 ms |
+| same checksum, 8 bytes at a time | 4096 B | 2.02 | 0.130 ms | 0.518 ms |
+| same checksum, 8 bytes at a time | 65536 B | 2.00 | 0.131 ms | 0.525 ms |
+| same checksum, 8 bytes at a time | 262144 B | 1.95 | 0.134 ms | 0.538 ms |
+| same checksum, 8 bytes at a time | 1 MiB | 1.96 | 0.134 ms | 0.536 ms |
+| crc32c crate: CPU instruction | 64 B | 8.76 | 0.030 ms | 0.120 ms |
+| crc32c crate: CPU instruction | 4096 B | 25.15 | 0.010 ms | 0.042 ms |
+| crc32c crate: CPU instruction | 65536 B | 28.90 | 0.009 ms | 0.036 ms |
+| crc32c crate: CPU instruction | 262144 B | 30.38 | 0.009 ms | 0.035 ms |
+| crc32c crate: CPU instruction | 1 MiB | 30.46 | 0.009 ms | 0.034 ms |

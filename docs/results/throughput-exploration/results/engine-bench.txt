@@ -1,0 +1,32 @@
+
+## In-process GET, 16-byte values, random keys over the whole set
+| live keys | threads | GETs per second | ns per GET (per thread) |
+| ---: | ---: | ---: | ---: |
+    populated 100000 keys in 94.97ms
+| 100000 | 1 |       4025474 |      248 |
+| 100000 | 4 |       3332006 |     1200 |
+| 100000 | 8 |       2973025 |     2691 |
+    populated 1000000 keys in 921.88ms
+| 1000000 | 1 |       1457916 |      686 |
+| 1000000 | 4 |       2764879 |     1447 |
+| 1000000 | 8 |       2823983 |     2833 |
+
+## In-process SET (overwrites of existing keys, 16-byte values), one write in flight per caller
+| callers | SETs per second | implied records per sync at 410 us |
+| ---: | ---: | ---: |
+    (queue-full retries answered BUSY: 0)
+| 1 |          2270 |      0.9 |
+    (queue-full retries answered BUSY: 0)
+| 8 |         12459 |      5.1 |
+    (queue-full retries answered BUSY: 0)
+| 64 |         47523 |     19.5 |
+    (queue-full retries answered BUSY: 0)
+| 128 |         60908 |     25.0 |
+
+## In-process SET with 256 KiB values, 8 callers (checksum and copy work instead of map work)
+    (queue-full retries answered BUSY: 0)
+| 8 |          1007 |      0.4 | 251.8 MiB/s |
+
+real	0m23.372s
+user	0m44.615s
+sys	0m8.702s

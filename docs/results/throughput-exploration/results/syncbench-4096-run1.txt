@@ -1,0 +1,16 @@
+| strategy | record bytes | records per sync | p50 us | p99 us | max us | mean us | records/s, serial |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| append, no sync | 4096 | 1 | 1.9 | 3.5 | 99.4 | 2.2 | 459376 |
+| append + fdatasync | 4096 | 1 | 462.6 | 609.1 | 1029.8 | 464.4 | 2153 |
+| append + fsync | 4096 | 1 | 449.1 | 579.3 | 732.6 | 449.2 | 2226 |
+| append + fdatasync, 8 per sync | 4096 | 8 | 516.1 | 612.4 | 1083.1 | 515.3 | 15524 |
+| append + fdatasync, 64 per sync | 4096 | 64 | 745.4 | 1029.3 | 4669.3 | 760.3 | 84179 |
+| append, O_DSYNC | 4096 | 1 | 446.0 | 584.8 | 1440.8 | 450.1 | 2222 |
+| append, O_DIRECT|O_DSYNC | 4096 | 1 | 437.1 | 536.1 | 977.4 | 438.6 | 2280 |
+| fixed-size pwrite + fdatasync | 4096 | 1 | 113.8 | 162.0 | 355.8 | 116.3 | 8600 |
+| fixed-size pwrite + fdatasync, 64 per sync | 4096 | 64 | 236.8 | 417.8 | 100327.9 | 307.7 | 207978 |
+| fixed-size pwrite, O_DSYNC | 4096 | 1 | 98.8 | 150.3 | 240.5 | 102.5 | 9752 |
+| fallocate pwrite + fdatasync | 4096 | 1 | 429.3 | 580.4 | 1351.8 | 434.8 | 2300 |
+| mmap store, no msync | 4096 | 1 | 1.2 | 67.0 | 114.9 | 2.4 | 414598 |
+| mmap store + msync, growing file | 4096 | 1 | 433.9 | 662.0 | 3270.1 | 443.2 | 2256 |
+| mmap store + msync, fixed-size file | 4096 | 1 | 111.1 | 146.9 | 353.4 | 112.2 | 8911 |

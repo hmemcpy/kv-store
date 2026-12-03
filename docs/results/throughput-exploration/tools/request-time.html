@@ -1,0 +1,129 @@
+<div class="ui-header">
+	<p class="ui-title" id="title"></p>
+	<p class="ui-sub">
+		Time per request in microseconds on a log scale. Blocking server, 4 client connections,
+		16-byte values, on a 4-core VM that also ran the load generator.
+	</p>
+</div>
+<svg id="chart" width="100%" height="240" tabindex="0" role="img" aria-label="Time taken by each step of a GET and a SET, log scale"></svg>
+<p class="ui-caption" id="readout" style="margin-top: 8px">&nbsp;</p>
+<style>
+	#chart {
+		display: block;
+		overflow: visible;
+		outline: none;
+	}
+	#chart:focus-visible {
+		outline: 2px solid var(--link);
+		outline-offset: 1px;
+	}
+	#chart text {
+		font-size: 11px;
+		fill: var(--muted-foreground);
+		font-variant-numeric: tabular-nums;
+	}
+	#chart .halo {
+		paint-order: stroke;
+		stroke: var(--background);
+		stroke-width: 3px;
+	}
+</style>
+<script>
+	{
+		// Microseconds per step, each measured on the same VM. `tone` 1 and 2 are the two steps the
+		// title names; 0 leaves the step gray.
+		const rows = [
+			{ group: 'GET, one request', label: 'Map lookup', value: 0.25, tone: 1, note: 'called in process, 4.0 million lookups per second on one thread' },
+			{ group: 'GET, one request', label: 'Server code', value: 3.7, tone: 0, note: 'user-side CPU per GET on the server, lookup included' },
+			{ group: 'GET, one request', label: 'Kernel socket work', value: 16.7, tone: 0, note: 'kernel CPU per GET: socket calls and thread wake-ups' },
+			{ group: 'GET, one request', label: 'Round trip', value: 37.2, tone: 0, note: 'median latency seen by the client' },
+			{ group: 'SET, one request on one connection', label: 'One disk sync', value: 405.9, tone: 2, note: 'median time to append a 64-byte record and sync it, over five runs' },
+			{ group: 'SET, one request on one connection', label: 'Round trip', value: 529.2, tone: 0, note: 'median latency seen by the client' },
+		]
+		const getShare = (rows[0].value / rows[3].value) * 100
+		const setShare = (rows[4].value / rows[5].value) * 100
+		document.getElementById('title').textContent =
+			`The map lookup is ${getShare.toFixed(1)}% of a GET, and one disk sync is ${Math.round(setShare)}% of a SET`
+
+		const svg = document.getElementById('chart')
+		const readout = document.getElementById('readout')
+		const ticks = [
+			[0.1, '0.1 µs'],
+			[1, '1 µs'],
+			[10, '10 µs'],
+			[100, '100 µs'],
+			[1000, '1 ms'],
+		]
+		const low = Math.log10(0.1)
+		const high = Math.log10(1000)
+		let focus = 0
+
+		const us = (value) => (value < 1 ? value.toFixed(2) : value < 10 ? value.toFixed(1) : Math.round(value)) + ' µs'
+
+		function draw() {
+			const w = svg.getBoundingClientRect().width
+			if (!w) return
+			const thin = w < 480
+			const left = thin ? 118 : 168
+			const right = thin ? 8 : 16
+			const rowHeight = 28
+			const groupHeight = 22
+			const bottom = 20
+			const height = 2 + rows.length * rowHeight + 2 * groupHeight + bottom
+			svg.setAttribute('height', height)
+			const x = (value) => left + ((Math.log10(value) - low) / (high - low)) * (w - left - right)
+			let seen = ''
+			let y = groupHeight
+			let marks = ''
+			for (const row of rows) {
+				if (row.group !== seen) {
+					if (seen) y += groupHeight
+					seen = row.group
+					marks += `<text x="0" y="${y - 7}" style="fill: var(--foreground)">${row.group}</text>`
+				}
+				const center = y + rowHeight / 2
+				const cx = x(row.value)
+				const color = row.tone === 1 ? 'var(--chart-1)' : row.tone === 2 ? 'var(--chart-2)' : 'var(--chart-context)'
+				marks += `<text x="${left - 10}" y="${center + 4}" text-anchor="end">${row.label}</text>`
+				marks += `<circle cx="${cx}" cy="${center}" r="${row.tone ? 5 : 4}" fill="${color}"/>`
+				const flip = cx > w - 64
+				marks += `<text class="halo" x="${cx + (flip ? -11 : 11)}" y="${center + 4}" text-anchor="${flip ? 'end' : 'start'}" style="fill: var(--foreground)">${us(row.value)}</text>`
+				if (row === rows[focus]) {
+					marks += `<line x1="${cx}" x2="${cx}" y1="${center - 12}" y2="${center + 12}" stroke="var(--foreground)" stroke-width="1"/>`
+				}
+				y += rowHeight
+			}
+			let guides = ''
+			for (const [value, label] of ticks) {
+				guides += `<line x1="${x(value)}" x2="${x(value)}" y1="0" y2="${height - bottom}" stroke="var(--grid)"/>`
+				const anchor = value === 0.1 ? 'start' : value === 1000 ? 'end' : 'middle'
+				guides += `<text x="${x(value) + (value === 0.1 ? 4 : value === 1000 ? -4 : 0)}" y="${height - 6}" text-anchor="${anchor}">${label}</text>`
+			}
+			svg.setAttribute('viewBox', `0 0 ${w} ${height}`)
+			svg.innerHTML = guides + marks
+			const row = rows[focus]
+			readout.textContent = `${row.label}: ${us(row.value)}, ${row.note}.`
+		}
+
+		svg.addEventListener('pointermove', (event) => {
+			const box = svg.getBoundingClientRect()
+			const index = Math.min(rows.length - 1, Math.max(0, Math.floor((event.clientY - box.top - 22) / 28)))
+			if (index !== focus) {
+				focus = index
+				draw()
+			}
+		})
+		svg.addEventListener('pointerleave', () => {
+			focus = 0
+			draw()
+		})
+		svg.addEventListener('keydown', (event) => {
+			if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+			event.preventDefault()
+			focus = Math.min(rows.length - 1, Math.max(0, focus + (event.key === 'ArrowDown' ? 1 : -1)))
+			draw()
+		})
+		new ResizeObserver(draw).observe(svg)
+		draw()
+	}
+</script>

@@ -1,0 +1,20 @@
+Pipeline 1: three GETs sent in one call
+  reply after    93 us: b'$1\r\nw\r\n'
+  reply after    95 us: b'$1\r\nw\r\n'
+  reply after    98 us: b'$1\r\nw\r\n'
+  server calls, microseconds after the first one:
+         0 us  SEND           b'$1\r\nw\r\n'
+        13 us  SEND           b'$1\r\nw\r\n'
+        22 us  SEND           b'$1\r\nw\r\n'
+
+Pipeline 2: SET pipe:a p1, SET pipe:a p2, GET pipe:a, sent in one call
+  reply after   826 us: b'+OK\r\n'
+  reply after   829 us: b'+OK\r\n'
+  reply after   833 us: b'$2\r\np2\r\n'
+  server calls, microseconds after the first one:
+         0 us  WRITE          record with a 6 byte key and a 2 byte value
+         7 us  FDATASYNC_BEGIN 
+       625 us  FDATASYNC_END  
+       679 us  SEND           b'+OK\r\n'
+       689 us  SEND           b'+OK\r\n'
+       695 us  SEND           b'$2\r\np2\r\n'

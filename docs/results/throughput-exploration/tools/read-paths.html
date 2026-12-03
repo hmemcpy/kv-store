@@ -1,0 +1,116 @@
+<div class="ui-header">
+	<p class="ui-title" id="title"></p>
+	<p class="ui-sub">
+		Random lookups over 1 million keys with 8 threads, no sockets, best of five runs, on a VM with
+		4 cores and 8 threads.
+	</p>
+</div>
+<svg id="chart" width="100%" height="200" tabindex="0" role="img" aria-label="Lookups per second by read path"></svg>
+<p class="ui-caption" id="readout" style="margin-top: 8px">&nbsp;</p>
+<style>
+	#chart {
+		display: block;
+		overflow: visible;
+		outline: none;
+	}
+	#chart:focus-visible {
+		outline: 2px solid var(--link);
+		outline-offset: 1px;
+	}
+	#chart text {
+		font-size: 11px;
+		fill: var(--muted-foreground);
+		font-variant-numeric: tabular-nums;
+	}
+	#chart .halo {
+		paint-order: stroke;
+		stroke: var(--background);
+		stroke-width: 3px;
+	}
+</style>
+<script>
+	{
+		// Millions of random GETs per second with 8 threads, all on the same standard hash map.
+		// `tone` 1 is today's read path, 2 is the sharded read path the title compares it with.
+		const rows = [
+			{ name: 'Plain map', how: 'no lock, no counter', value: 32.4, tone: 0, fourThreads: 16.5 },
+			{ name: 'Snapshot pointer', how: 'no lock', value: 26.8, tone: 0, fourThreads: 12.5 },
+			{ name: '64 maps, 64 counters', how: 'sharded', value: 12.5, tone: 2, fourThreads: 7.9 },
+			{ name: 'One read/write lock', how: 'around one map', value: 3.7, tone: 0, fourThreads: 4.0 },
+			{ name: 'Today', how: 'one lock, one counter', value: 1.9, tone: 1, fourThreads: 1.9 },
+		]
+		const today = rows.find((row) => row.tone === 1)
+		const shards = rows.find((row) => row.tone === 2)
+		document.getElementById('title').textContent =
+			`Today's read path stops near ${today.value.toFixed(1)}M GETs a second; 64 shards reach ${shards.value.toFixed(1)}M`
+
+		const svg = document.getElementById('chart')
+		const readout = document.getElementById('readout')
+		const top = 40
+		let focus = 2
+
+		const color = (row) => (row.tone === 1 ? 'var(--chart-1)' : row.tone === 2 ? 'var(--chart-2)' : 'var(--chart-context)')
+
+		function draw() {
+			const w = svg.getBoundingClientRect().width
+			if (!w) return
+			const thin = w < 480
+			const left = thin ? 136 : 196
+			// The right margin keeps the value label clear of the longest bar.
+			const right = 56
+			const rowHeight = 34
+			const bottom = 20
+			const height = rows.length * rowHeight + bottom
+			svg.setAttribute('height', height)
+			const x = (value) => left + (value / top) * (w - left - right)
+			let guides = ''
+			for (let value = 0; value <= top; value += thin ? 20 : 10) {
+				guides += `<line x1="${x(value)}" x2="${x(value)}" y1="0" y2="${height - bottom}" stroke="${value === 0 ? 'var(--border)' : 'var(--grid)'}"/>`
+				const anchor = value === 0 ? 'start' : 'middle'
+				guides += `<text x="${x(value) + (value === 0 ? 2 : 0)}" y="${height - 6}" text-anchor="${anchor}">${value === 0 ? '0' : value === top ? value + 'M GETs/s' : value}</text>`
+			}
+			let marks = ''
+			rows.forEach((row, index) => {
+				const center = index * rowHeight + rowHeight / 2
+				marks += `<text x="${left - 10}" y="${center - 3}" text-anchor="end" style="fill: ${index === focus ? 'var(--foreground)' : 'var(--muted-foreground)'}">${row.name}</text>`
+				marks += `<text x="${left - 10}" y="${center + 10}" text-anchor="end">${row.how}</text>`
+				if (index === focus) {
+					marks += `<rect x="0" y="${center - 12}" width="${w}" height="24" fill="var(--muted)"/>`
+				}
+			})
+			let bars = ''
+			let labels = ''
+			rows.forEach((row, index) => {
+				const center = index * rowHeight + rowHeight / 2
+				const end = x(row.value)
+				bars += `<rect x="${left}" y="${center - 5}" width="${Math.max(2, end - left)}" height="10" fill="${color(row)}"/>`
+				labels += `<text x="${end + 7}" y="${center + 4}" style="fill: var(--foreground)">${row.value.toFixed(1)}M</text>`
+			})
+			svg.setAttribute('viewBox', `0 0 ${w} ${height}`)
+			svg.innerHTML = guides + marks + bars + labels
+			const row = rows[focus]
+			readout.textContent = `${row.name}, ${row.how}: ${row.value.toFixed(1)}M GETs a second with 8 threads, ${row.fourThreads.toFixed(1)}M with 4.`
+		}
+
+		svg.addEventListener('pointermove', (event) => {
+			const box = svg.getBoundingClientRect()
+			const index = Math.min(rows.length - 1, Math.max(0, Math.floor((event.clientY - box.top) / 34)))
+			if (index !== focus) {
+				focus = index
+				draw()
+			}
+		})
+		svg.addEventListener('pointerleave', () => {
+			focus = 2
+			draw()
+		})
+		svg.addEventListener('keydown', (event) => {
+			if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+			event.preventDefault()
+			focus = Math.min(rows.length - 1, Math.max(0, focus + (event.key === 'ArrowDown' ? 1 : -1)))
+			draw()
+		})
+		new ResizeObserver(draw).observe(svg)
+		draw()
+	}
+</script>

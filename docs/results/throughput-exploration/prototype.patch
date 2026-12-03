@@ -1,0 +1,455 @@
+--- a/crates/kv-store/src/server.rs
++++ b/crates/kv-store/src/server.rs
+@@ -1,4 +1,4 @@
+-use crate::{Command, Config, Engine, Reply, Store, WriteError};
++use crate::{Command, Config, Decoder, Engine, Frame, Reply, Store, WriteError};
+ use std::{
+     io::{self, BufRead, BufReader, Read, Write},
+     net::{Shutdown, TcpListener, TcpStream},
+@@ -133,13 +133,113 @@
+             deadline: Instant::now(),
+         },
+     );
++    // A frame that was still incomplete when the SETs before it were submitted.
++    let mut partial: Option<(Decoder, Instant)> = None;
+     while !store.is_stopping() {
+-        wire.get_mut().reset(timeout)?;
+-        let mut decoder = store.decoder();
+-        let (reply, close) = loop {
++        // SETs submitted so far, in request order. Each holds the writer's reply or its refusal.
++        let mut group: Vec<Result<mpsc::Receiver<Result<(), WriteError>>, WriteError>> = Vec::new();
++        // What ends the group: a GET to run afterwards, a rejected frame, or a closed stream.
++        let (mut get, mut failure, mut closed) = (None, None, false);
++        while !store.is_stopping() {
++            let mut decoder = match partial.take() {
++                Some((decoder, deadline)) => {
++                    wire.get_mut().deadline = deadline;
++                    decoder
++                }
++                None => {
++                    wire.get_mut().reset(timeout)?;
++                    store.decoder()
++                }
++            };
++            // After the first SET, only frames already received join the group. A slow sender
++            // cannot hold back the replies for what it has already sent.
++            match decode(&mut wire, &mut decoder, group.is_empty(), store)? {
++                Frame::Incomplete => {
++                    partial = Some((decoder, wire.get_ref().deadline));
++                    break;
++                }
++                Frame::Complete(Ok(Command::Set { key, value })) => {
++                    let (tx, rx) = mpsc::sync_channel(1);
++                    let submitted =
++                        store.try_set(key, value, decoder.into_reservation(), move |result| {
++                            let _ = tx.send(result);
++                        });
++                    match submitted {
++                        Ok(()) => group.push(Ok(rx)),
++                        Err(reason) => {
++                            group.push(Err(reason.into()));
++                            break;
++                        }
++                    }
++                }
++                Frame::Complete(Ok(Command::Get { key })) => {
++                    get = Some(key);
++                    break;
++                }
++                Frame::Complete(Err(error)) => {
++                    failure = Some(error);
++                    break;
++                }
++                Frame::Closed(error) => {
++                    closed = true;
++                    failure = error;
++                    break;
++                }
++            }
++        }
++        // The writer completes accepted SETs in order. A refusal is already final.
++        let socket = wire.get_mut();
++        for pending in group {
++            let result = match pending {
++                Ok(rx) => rx.recv().unwrap_or(Err(WriteError::OutcomeUnknown)),
++                Err(error) => Err(error),
++            };
++            socket.reset(timeout)?;
++            send(socket, result.map_or_else(Reply::Error, |()| Reply::Ok))?;
++        }
++        let mut close = false;
++        if let Some(key) = get {
+             if store.is_stopping() {
+                 return Ok(());
+             }
++            socket.reset(timeout)?;
++            send(
++                socket,
++                store
++                    .get(&key)
++                    .map_or_else(|reason| Reply::Error(reason.into()), Reply::Value),
++            )?;
++        }
++        if let Some(error) = failure {
++            socket.reset(timeout)?;
++            send(socket, Reply::Error(error.reason.into()))?;
++            close = error.close;
++        }
++        if closed || close {
++            return Ok(());
++        }
++    }
++    Ok(())
++}
++
++/// Decodes one frame for `decoder`, which may already hold its first bytes. Only bytes already
++/// received are used, unless `wait` is set: then the socket is read until the frame is complete.
++fn decode(
++    wire: &mut BufReader<Socket>,
++    decoder: &mut Decoder,
++    wait: bool,
++    store: &Store,
++) -> io::Result<Frame> {
++    loop {
++        let (used, frame) = decoder.feed(wire.buffer());
++        wire.consume(used);
++        if let Some(result) = frame {
++            return Ok(Frame::Complete(result));
++        }
++        if wire.buffer().is_empty() {
++            if !wait {
++                return Ok(Frame::Incomplete);
++            }
+             wire.get_ref().time_left()?;
+             let read = match wire.read(decoder.read_target()) {
+                 Ok(read) => read,
+@@ -148,53 +248,17 @@
+             };
+             if read == 0 {
+                 if store.is_stopping() {
+-                    return Ok(());
++                    return Ok(Frame::Closed(None));
+                 }
+-                let Some(error) = decoder.eof() else {
+-                    return Ok(());
+-                };
+-                drop(decoder);
+-                break (Reply::Error(error.reason.into()), error.close);
++                return Ok(Frame::Closed(decoder.eof()));
+             }
+             match decoder.advance(read) {
+                 Ok(None) => {}
+-                Ok(Some(Command::Get { key })) => {
+-                    drop(decoder);
+-                    if store.is_stopping() {
+-                        return Ok(());
+-                    }
+-                    break (
+-                        store
+-                            .get(&key)
+-                            .map_or_else(|reason| Reply::Error(reason.into()), Reply::Value),
+-                        false,
+-                    );
+-                }
+-                Ok(Some(Command::Set { key, value })) => {
+-                    let (tx, rx) = mpsc::sync_channel(1);
+-                    let result =
+-                        match store.try_set(key, value, decoder.into_reservation(), move |result| {
+-                            let _ = tx.send(result);
+-                        }) {
+-                            Ok(()) => rx.recv().unwrap_or(Err(WriteError::OutcomeUnknown)),
+-                            Err(reason) => Err(reason.into()),
+-                        };
+-                    break (result.map_or_else(Reply::Error, |()| Reply::Ok), false);
+-                }
+-                Err(error) => {
+-                    drop(decoder);
+-                    break (Reply::Error(error.reason.into()), error.close);
+-                }
++                Ok(Some(command)) => return Ok(Frame::Complete(Ok(command))),
++                Err(error) => return Ok(Frame::Complete(Err(error))),
+             }
+-        };
+-        let socket = wire.get_mut();
+-        socket.reset(timeout)?;
+-        send(socket, reply)?;
+-        if close {
+-            break;
+         }
+     }
+-    Ok(())
+ }
+ 
+ fn send(out: &mut impl Write, mut reply: Reply) -> io::Result<()> {
+--- a/crates/kv-store/src/wire.rs
++++ b/crates/kv-store/src/wire.rs
+@@ -1,6 +1,17 @@
+ use crate::{Command, Key, ReadLease, Rejection, Reservation, Value, WireLimits, WriteError};
+ use kv_protocol::{FrameError, FrameReader, Request, Response};
+ 
++/// What became of one frame.
++#[derive(Debug)]
++pub enum Frame {
++    /// The frame is complete.
++    Complete(Result<Command, DecodeError>),
++    /// The frame needs more bytes than are buffered.
++    Incomplete,
++    /// The peer finished sending. `Some` is a torn final frame.
++    Closed(Option<DecodeError>),
++}
++
+ #[derive(Debug, Clone, Copy)]
+ pub struct DecodeError {
+     pub reason: Rejection,
+@@ -97,6 +108,17 @@
+         self.reservation
+     }
+ 
++    /// Offers bytes that were already received, at most as many as the frame takes now.
++    /// Returns how many were used and the frame's result when it is complete.
++    pub fn feed(&mut self, bytes: &[u8]) -> (usize, Option<Result<Command, DecodeError>>) {
++        let count = bytes.len().min(self.read_target().len());
++        if count == 0 {
++            return (0, None);
++        }
++        self.read_target()[..count].copy_from_slice(&bytes[..count]);
++        (count, self.advance(count).transpose())
++    }
++
+     /// EOF between frames is clean; a partial frame is rejected.
+     pub fn eof(&mut self) -> Option<DecodeError> {
+         self.frame
+--- a/crates/kv-store/src/lib.rs
++++ b/crates/kv-store/src/lib.rs
+@@ -20,7 +20,7 @@
+ pub use engine::{Engine, ReadLease, Store};
+ pub use server::run;
+ use std::{fmt, sync::Arc};
+-pub use wire::{DecodeError, Decoder, Reply};
++pub use wire::{DecodeError, Decoder, Frame, Reply};
+ 
+ pub(crate) const MAX_KEY: usize = 1 << 20;
+ pub(crate) const MAX_VALUE: usize = kv_protocol::MAX_VALUE_BYTES;
+--- a/crates/tokio-server/src/transport.rs
++++ b/crates/tokio-server/src/transport.rs
+@@ -1,11 +1,11 @@
+-use kv_store::{Command, Config, Engine, Reply, Store, WriteError};
++use kv_store::{Command, Config, Decoder, Engine, Frame, Reply, Store, WriteError};
+ use std::{
+     io::{self, BufRead, Write},
+     thread,
+     time::Duration,
+ };
+ use tokio::{
+-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
++    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+     net::{TcpListener, TcpStream},
+     sync::{oneshot, watch},
+     task::JoinSet,
+@@ -124,76 +124,146 @@
+     mut stopped: watch::Receiver<bool>,
+ ) -> io::Result<()> {
+     let mut wire = BufReader::with_capacity(4096, socket);
++    // A frame that was still incomplete when the SETs before it were submitted.
++    let mut partial: Option<(Decoder, Instant)> = None;
+     while !store.is_stopping() {
+-        let mut decoder = store.decoder();
+-        let deadline = deadline_after(Instant::now(), io_timeout)?;
+-        let read_frame = async {
+-            loop {
+-                if store.is_stopping() {
+-                    return Ok(None);
+-                }
+-                if Instant::now() >= deadline {
+-                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+-                }
+-                let count = match wire.read(decoder.read_target()).await {
+-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+-                    result => result?,
++        // SETs submitted so far, in request order. Each holds the writer's reply or its refusal.
++        let mut group: Vec<Result<oneshot::Receiver<Result<(), WriteError>>, WriteError>> =
++            Vec::new();
++        // What ends the group: a GET to run afterwards, a rejected frame, or a closed stream.
++        let (mut get, mut failure, mut closed) = (None, None, false);
++        while !store.is_stopping() {
++            let (mut decoder, deadline) = match partial.take() {
++                Some((decoder, deadline)) => (decoder, deadline),
++                None => (store.decoder(), deadline_after(Instant::now(), io_timeout)?),
++            };
++            // After the first SET, only frames already received join the group. A slow sender
++            // cannot hold back the replies for what it has already sent.
++            let decoded = if group.is_empty() {
++                let read_frame = async {
++                    loop {
++                        if store.is_stopping() {
++                            return Ok(Frame::Closed(None));
++                        }
++                        if Instant::now() >= deadline {
++                            return Err(io::Error::from(io::ErrorKind::TimedOut));
++                        }
++                        let count = match wire.read(decoder.read_target()).await {
++                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++                            result => result?,
++                        };
++                        if count == 0 {
++                            if store.is_stopping() {
++                                return Ok(Frame::Closed(None));
++                            }
++                            return Ok(Frame::Closed(decoder.eof()));
++                        }
++                        match decoder.advance(count) {
++                            Ok(None) => {}
++                            Ok(Some(command)) => return Ok(Frame::Complete(Ok(command))),
++                            Err(error) => return Ok(Frame::Complete(Err(error))),
++                        }
++                    }
+                 };
+-                if count == 0 {
+-                    if store.is_stopping() {
+-                        return Ok(None);
+-                    }
+-                    return Ok(decoder.eof().map(Err));
+-                }
+-                match decoder.advance(count) {
+-                    Ok(None) => {}
+-                    Ok(Some(command)) => return Ok(Some(Ok(command))),
+-                    Err(error) => return Ok(Some(Err(error))),
++                tokio::select! {
++                    biased;
++                    // Shutdown ends the frame. SETs already submitted still get their replies.
++                    _ = stopped.changed() => None,
++                    result = timeout_at(deadline, read_frame) => Some(result.map_err(|_| io::ErrorKind::TimedOut)??),
+                 }
+-            }
+-        };
+-        let decoded = tokio::select! {
+-            biased;
+-            _ = stopped.changed() => break,
+-            result = timeout_at(deadline, read_frame) => result.map_err(|_| io::ErrorKind::TimedOut)??,
+-        };
+-        let (reply, close) = match decoded {
+-            None => break,
+-            Some(Err(error)) => {
+-                drop(decoder);
+-                (Reply::Error(error.reason.into()), error.close)
+-            }
+-            Some(Ok(Command::Get { key })) => {
+-                drop(decoder);
+-                if store.is_stopping() {
++            } else {
++                Some(loop {
++                    let (used, frame) = decoder.feed(wire.buffer());
++                    wire.consume(used);
++                    if let Some(result) = frame {
++                        break Frame::Complete(result);
++                    }
++                    if wire.buffer().is_empty() {
++                        break Frame::Incomplete;
++                    }
++                })
++            };
++            let Some(decoded) = decoded else {
++                break;
++            };
++            match decoded {
++                Frame::Incomplete => {
++                    partial = Some((decoder, deadline));
++                    break;
++                }
++                Frame::Complete(Ok(Command::Set { key, value })) => {
++                    let (tx, rx) = oneshot::channel();
++                    let submitted =
++                        store.try_set(key, value, decoder.into_reservation(), move |result| {
++                            let _ = tx.send(result);
++                        });
++                    match submitted {
++                        Ok(()) => group.push(Ok(rx)),
++                        Err(reason) => {
++                            group.push(Err(reason.into()));
++                            break;
++                        }
++                    }
++                }
++                Frame::Complete(Ok(Command::Get { key })) => {
++                    get = Some(key);
+                     break;
+                 }
+-                (
++                Frame::Complete(Err(error)) => {
++                    failure = Some(error);
++                    break;
++                }
++                Frame::Closed(error) => {
++                    closed = true;
++                    failure = error;
++                    break;
++                }
++            }
++        }
++        // The writer completes accepted SETs in order. A refusal is already final.
++        for pending in group {
++            let result = match pending {
++                Ok(rx) => rx.await.unwrap_or(Err(WriteError::OutcomeUnknown)),
++                Err(error) => Err(error),
++            };
++            let end = deadline_after(Instant::now(), io_timeout)?;
++            timeout_at(
++                end,
++                send(
++                    wire.get_mut(),
++                    result.map_or_else(Reply::Error, |()| Reply::Ok),
++                ),
++            )
++            .await
++            .map_err(|_| io::ErrorKind::TimedOut)??;
++        }
++        let mut close = false;
++        if let Some(key) = get {
++            if store.is_stopping() {
++                return Ok(());
++            }
++            let end = deadline_after(Instant::now(), io_timeout)?;
++            timeout_at(
++                end,
++                send(
++                    wire.get_mut(),
+                     store
+                         .get(&key)
+                         .map_or_else(|reason| Reply::Error(reason.into()), Reply::Value),
+-                    false,
+-                )
+-            }
+-            Some(Ok(Command::Set { key, value })) => {
+-                let (tx, rx) = oneshot::channel();
+-                let result =
+-                    match store.try_set(key, value, decoder.into_reservation(), move |result| {
+-                        let _ = tx.send(result);
+-                    }) {
+-                        Ok(()) => rx.await.unwrap_or(Err(WriteError::OutcomeUnknown)),
+-                        Err(reason) => Err(reason.into()),
+-                    };
+-                (result.map_or_else(Reply::Error, |()| Reply::Ok), false)
+-            }
+-        };
+-
+-        let end = deadline_after(Instant::now(), io_timeout)?;
+-        timeout_at(end, send(wire.get_mut(), reply))
++                ),
++            )
+             .await
+             .map_err(|_| io::ErrorKind::TimedOut)??;
+-        if close {
+-            break;
++        }
++        if let Some(error) = failure {
++            let end = deadline_after(Instant::now(), io_timeout)?;
++            timeout_at(end, send(wire.get_mut(), Reply::Error(error.reason.into())))
++                .await
++                .map_err(|_| io::ErrorKind::TimedOut)??;
++            close = error.close;
++        }
++        if closed || close {
++            return Ok(());
+         }
+     }
+     Ok(())

@@ -1,0 +1,440 @@
+    Checking kv-store v0.1.0 (/home/user/workspace/repo/.amp/in/orb-backup/explore/proto/crates/kv-store)
+    Checking kv-tokio-server v0.1.0 (/home/user/workspace/repo/.amp/in/orb-backup/explore/proto/crates/tokio-server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.37s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+   Compiling kv-store v0.1.0 (/home/user/workspace/repo/.amp/in/orb-backup/explore/proto/crates/kv-store)
+   Compiling kv-tokio-server v0.1.0 (/home/user/workspace/repo/.amp/in/orb-backup/explore/proto/crates/tokio-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.84s
+     Running unittests src/lib.rs (target/debug/deps/kv_client-a95ee1c8342b12eb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/kv_cli-a5dab02b1cf21bb7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../tests/client/cli.rs (target/debug/deps/cli-5af9e4f43086f9c8)
+
+running 3 tests
+test console_stops_on_lost_reply_without_sending_next_command ... ok
+test console_preserves_bytes_and_recovers_from_command_errors ... ok
+test cli_help_and_invalid_options_do_not_need_a_server ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running ../../tests/client/client.rs (target/debug/deps/client-2f8467175c347dea)
+
+running 3 tests
+test loopback_client_preserves_binary_and_pipelined_replies ... ok
+test reply_limits_and_timeouts_are_checked ... ok
+test incomplete_reply_timeout_requires_a_new_connection ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/lib.rs (target/debug/deps/kv_persistence_model-ebc9ed024db9ce22)
+
+running 6 tests
+test history::tests::empty_is_present_and_rejection_cannot_supply_it ... ok
+test history::tests::overlaps_require_backtracking_past_both_timestamp_orders ... ok
+test history::tests::replay_only_write_can_become_effective_after_its_unknown_wire_reply ... ok
+test history::tests::ties_overlap_but_strictly_later_writes_cannot_explain_a_read ... ok
+test history::tests::unknown_can_apply_or_drop_but_not_move_or_apply_twice ... ok
+test history::tests::invalid_intervals_and_bounds_are_not_history_failures ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+
+     Running tests/persistence.rs (target/debug/deps/persistence-bca78719a6051655)
+
+running 7 tests
+test process_restart_syncs_complete_cached_records_before_serving ... ok
+test unknown_write_may_be_replay_only_or_already_visible ... ok
+test unsynced_appends_include_every_byte_cut_and_only_complete_records_replay ... ok
+test baseline_survives_every_boundary ... ok
+test unsynced_repair_can_mix_the_old_tail_with_the_new_append ... ok
+test bad_order_has_specific_counterexamples ... ok
+test tail_repair_survives_a_second_crash_and_preserves_the_next_acknowledged_write ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/kv_protocol-78a2eb4115a156ad)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../tests/protocol.rs (target/debug/deps/protocol-b43be3383721c3b3)
+
+running 4 tests
+test binary_messages_match_resp2_layout ... ok
+test serde_derives_define_command_names_and_arguments ... ok
+test invalid_message_shapes_and_error_lines_are_rejected ... ok
+test unsafe_shapes_and_lengths_are_rejected_before_body_allocation ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/kv_store-315c96aeff5548af)
+
+running 3 tests
+test format::tests::crc32c_standard_vector ... ok
+test format::tests::record_layout ... ok
+test format::tests::short_payload_requires_intact_header ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/kv_server-a52e8e0dc50dba03)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running ../../tests/kv-store/engine.rs (target/debug/deps/engine-654e4769424f0b91)
+
+running 5 tests
+test invalid_library_config_does_not_create_storage ... ok
+test decoders_share_the_byte_budget_and_release_incomplete_uploads ... ok
+test read_leases_keep_old_bytes_charged_until_released ... ok
+test existing_lock_without_log_is_not_an_empty_directory ... ok
+test shutdown_drains_accepted_writes_with_bounded_batches ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running ../../tests/kv-store/payload.rs (target/debug/deps/payload-ad88f8a75aabeb3e)
+
+running 1 test
+test payload_construction_preserves_bytes_and_bounds ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running unittests src/main.rs (target/debug/deps/kv_tokio_server-2692bac4a88c0dff)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/kv_validation-7f8b85bfcbd8329c)
+
+running 3 tests
+test history::tests::only_unknown_set_can_first_take_effect_during_replay ... ok
+test history::tests::failed_get_is_recorded_but_cannot_constrain_state ... ok
+test process::tests::waits_only_until_the_configured_readiness_deadline ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running unittests src/main.rs (target/debug/deps/kv_validate-363117c94660ff6f)
+
+running 23 tests
+test storage::tests::fixture_checksums_match_published_crc32c_vector ... ok
+test sync::scenario::tests::reads_the_bytes_a_write_returned_and_a_path_with_spaces ... ok
+test sync::scenario::tests::accepts_a_failed_sync_that_is_reported_after_it_happens ... ok
+test sync::scenario::tests::rejects_a_directory_synced_before_the_log_file ... ok
+test sync::scenario::tests::accepts_ok_and_value_after_the_sync_that_covers_the_record ... ok
+test sync::scenario::tests::rejects_a_failed_sync_reported_before_it_happens ... ok
+test sync::scenario::tests::rejects_a_missing_ready_line ... ok
+test sync::scenario::tests::rejects_a_value_sent_before_its_record_is_synced ... ok
+test sync::scenario::tests::rejects_a_missing_ok_reply ... ok
+test sync::scenario::tests::rejects_a_sync_of_another_file ... ok
+test sync::scenario::tests::rejects_a_short_record_even_when_the_sync_returned ... ok
+test sync::scenario::tests::rejects_a_failed_run_with_no_failed_sync ... ok
+test sync::scenario::tests::rejects_an_unreadable_line ... ok
+test sync::scenario::tests::rejects_an_append_after_a_failed_sync ... ok
+test sync::scenario::tests::rejects_an_injected_failure_in_a_run_that_should_not_fail ... ok
+test sync::scenario::tests::rejects_a_failed_sync_without_the_replies_it_must_cause ... ok
+test sync::scenario::tests::rejects_ok_in_a_run_whose_sync_failed ... ok
+test sync::scenario::tests::rejects_ok_sent_before_the_record_is_appended ... ok
+test sync::scenario::tests::rejects_another_sync_after_a_failed_sync ... ok
+test sync::scenario::tests::rejects_ok_sent_before_the_record_is_synced ... ok
+test sync::scenario::tests::rejects_startup_without_the_log_sync ... ok
+test sync::scenario::tests::rejects_ok_sent_while_the_held_sync_is_still_running ... ok
+test sync::scenario::tests::rejects_startup_without_the_directory_sync ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kv_client
+
+running 1 test
+test crates/client/src/lib.rs - (line 17) - compile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kv_persistence_model
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kv_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests kv_store
+
+running 5 tests
+test crates/kv-store/src/../../../tests/kv-store/doctests.rs - tests (line 17) - compile fail ... ok
+test crates/kv-store/src/../../../tests/kv-store/doctests.rs - tests (line 5) - compile fail ... ok
+test crates/kv-store/src/../../../tests/kv-store/doctests.rs - tests (line 2) - compile fail ... ok
+test crates/kv-store/src/../../../tests/kv-store/doctests.rs - tests (line 8) - compile fail ... ok
+test crates/kv-store/src/../../../tests/kv-store/doctests.rs - tests (line 12) - compile fail ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+   Doc-tests kv_validation
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling kv-tokio-server v0.1.0 (/home/user/workspace/repo/.amp/in/orb-backup/explore/proto/crates/tokio-server)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.59s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running `target/debug/kv-validate --server /home/user/workspace/repo/.amp/in/orb-backup/explore/proto/target/debug/kv-server`
+PASS protocol (0.482s)
+PASS request-limits (0.039s)
+error: invalid connection, queue, request, in-flight, or time limit
+
+Usage: kv-server [OPTIONS] --data-dir <DIR>
+
+For more information, try '--help'.
+error: invalid connection, queue, request, in-flight, or time limit
+
+Usage: kv-server [OPTIONS] --data-dir <DIR>
+
+For more information, try '--help'.
+error: --batch-bytes must fit one maximum legal SET record
+
+Usage: kv-server [OPTIONS] --data-dir <DIR>
+
+For more information, try '--help'.
+error: invalid connection, queue, request, in-flight, or time limit
+
+Usage: kv-server [OPTIONS] --data-dir <DIR>
+
+For more information, try '--help'.
+error: --bind must use a loopback IP
+
+Usage: kv-server [OPTIONS] --data-dir <DIR>
+
+For more information, try '--help'.
+error: invalid value 'not-a-number' for '--tenant <TENANT>': invalid digit found in string
+
+For more information, try '--help'.
+error: invalid value '184467440737095516160' for '--inflight-bytes <INFLIGHT>': number too large to fit in target type
+
+For more information, try '--help'.
+error: unexpected argument '--not-a-server-option' found
+
+Usage: kv-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT>
+
+For more information, try '--help'.
+error: unexpected argument '--experiment' found
+
+Usage: kv-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT>
+
+For more information, try '--help'.
+error: unexpected argument '--control-dir' found
+
+Usage: kv-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT>
+
+For more information, try '--help'.
+error: unexpected argument '--tenant-listeners' found
+
+  tip: a similar argument exists: '--tenant'
+
+Usage: kv-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT>
+
+For more information, try '--help'.
+error: unexpected argument '--max-header-bytes' found
+
+  tip: a similar argument exists: '--max-key-bytes'
+
+Usage: kv-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT> --max-key-bytes <KEY>
+
+For more information, try '--help'.
+error: unexpected argument '--max-arguments' found
+
+  tip: a similar argument exists: '--max-value-bytes'
+
+Usage: kv-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT> --max-value-bytes <VALUE>
+
+For more information, try '--help'.
+PASS configuration (0.050s)
+PASS connection-limit (1.247s)
+PASS slow-reader (1.797s)
+PASS inflight-limit (0.037s)
+PASS quota-order (0.043s)
+PASS visibility-and-session-order (0.020s)
+PASS lost-replies (0.027s)
+Error: kv-server failed
+
+Caused by:
+    cannot own data directory: lock acquisition failed because the operation would block
+Error: kv-server failed
+
+Caused by:
+    missing log in nonempty data directory
+Error: kv-server failed
+
+Caused by:
+    missing log in existing data directory
+PASS ownership (0.034s)
+PASS process-crash (0.031s)
+writes disabled (append): File too large (os error 27)
+PASS io-failures (0.032s)
+writes disabled (sync): Input/output error (os error 5)
+PASS sync-order (2.116s)
+PASS graceful-shutdown (0.121s)
+Error: kv-server failed
+
+Caused by:
+    bad record header checksum
+Error: kv-server failed
+
+Caused by:
+    bad record checksum
+Error: kv-server failed
+
+Caused by:
+    record lengths exceed format limits
+Error: kv-server failed
+
+Caused by:
+    bad record checksum
+Error: kv-server failed
+
+Caused by:
+    missing log in existing data directory
+PASS corruption-and-truncation (0.824s)
+PASS recovery-and-limits (0.041s)
+PASS append-history (0.034s)
+17 scenarios passed
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running `target/debug/kv-validate --server /home/user/workspace/repo/.amp/in/orb-backup/explore/proto/target/debug/kv-tokio-server`
+PASS protocol (0.437s)
+PASS request-limits (0.029s)
+error: invalid connection, queue, request, in-flight, or time limit
+
+Usage: kv-tokio-server [OPTIONS] --data-dir <DIR>
+
+For more information, try '--help'.
+error: invalid connection, queue, request, in-flight, or time limit
+
+Usage: kv-tokio-server [OPTIONS] --data-dir <DIR>
+
+For more information, try '--help'.
+error: --batch-bytes must fit one maximum legal SET record
+
+Usage: kv-tokio-server [OPTIONS] --data-dir <DIR>
+
+For more information, try '--help'.
+error: invalid connection, queue, request, in-flight, or time limit
+
+Usage: kv-tokio-server [OPTIONS] --data-dir <DIR>
+
+For more information, try '--help'.
+error: --bind must use a loopback IP
+
+Usage: kv-tokio-server [OPTIONS] --data-dir <DIR>
+
+For more information, try '--help'.
+error: invalid value 'not-a-number' for '--tenant <TENANT>': invalid digit found in string
+
+For more information, try '--help'.
+error: invalid value '184467440737095516160' for '--inflight-bytes <INFLIGHT>': number too large to fit in target type
+
+For more information, try '--help'.
+error: unexpected argument '--not-a-server-option' found
+
+Usage: kv-tokio-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT>
+
+For more information, try '--help'.
+error: unexpected argument '--experiment' found
+
+Usage: kv-tokio-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT>
+
+For more information, try '--help'.
+error: unexpected argument '--control-dir' found
+
+Usage: kv-tokio-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT>
+
+For more information, try '--help'.
+error: unexpected argument '--tenant-listeners' found
+
+  tip: a similar argument exists: '--tenant'
+
+Usage: kv-tokio-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT>
+
+For more information, try '--help'.
+error: unexpected argument '--max-header-bytes' found
+
+  tip: a similar argument exists: '--max-key-bytes'
+
+Usage: kv-tokio-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT> --max-key-bytes <KEY>
+
+For more information, try '--help'.
+error: unexpected argument '--max-arguments' found
+
+  tip: a similar argument exists: '--max-value-bytes'
+
+Usage: kv-tokio-server --data-dir <DIR> --bind <IP:PORT> --tenant <TENANT> --max-value-bytes <VALUE>
+
+For more information, try '--help'.
+PASS configuration (0.060s)
+PASS connection-limit (1.210s)
+PASS slow-reader (1.782s)
+PASS inflight-limit (0.031s)
+PASS quota-order (0.039s)
+PASS visibility-and-session-order (0.019s)
+PASS lost-replies (0.025s)
+Error: kv-tokio-server failed
+
+Caused by:
+    cannot own data directory: lock acquisition failed because the operation would block
+Error: kv-tokio-server failed
+
+Caused by:
+    missing log in nonempty data directory
+Error: kv-tokio-server failed
+
+Caused by:
+    missing log in existing data directory
+PASS ownership (0.037s)
+PASS process-crash (0.028s)
+writes disabled (append): File too large (os error 27)
+PASS io-failures (0.029s)
+writes disabled (sync): Input/output error (os error 5)
+PASS sync-order (2.112s)
+PASS graceful-shutdown (0.120s)
+Error: kv-tokio-server failed
+
+Caused by:
+    bad record header checksum
+Error: kv-tokio-server failed
+
+Caused by:
+    bad record checksum
+Error: kv-tokio-server failed
+
+Caused by:
+    record lengths exceed format limits
+Error: kv-tokio-server failed
+
+Caused by:
+    bad record checksum
+Error: kv-tokio-server failed
+
+Caused by:
+    missing log in existing data directory
+PASS corruption-and-truncation (0.743s)
+PASS recovery-and-limits (0.027s)
+PASS append-history (0.029s)
+17 scenarios passed
+
+real	0m17.391s
+user	0m7.705s
+sys	0m2.829s
+exit=0

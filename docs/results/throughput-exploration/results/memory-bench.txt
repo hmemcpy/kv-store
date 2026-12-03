@@ -1,0 +1,5 @@
+| entries | key + value bytes | payload per entry | resident memory per entry | overhead | load time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2000000 | 28 B | 28 B | 173 B | 6.2x | 3.72s |
+| 4000000 | 28 B | 28 B | 170 B | 6.1x | 8.43s |
+| 2000000 | 112 B | 112 B | 247 B | 2.2x | 5.17s |

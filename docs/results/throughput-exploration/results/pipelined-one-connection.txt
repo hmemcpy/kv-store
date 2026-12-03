@@ -1,0 +1,11 @@
+# One connection, blocking server. Each row sends DEPTH requests in one write, then reads DEPTH replies.
+| workload | depth | requests/s | p50 per batch us | p50 per request us | server context switches per request |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| getpipe | 1 | 26,206 | 36.4 | 36.4 | 1.02 |
+| getpipe | 4 | 52,060 | 75.9 | 19.0 | 0.26 |
+| getpipe | 16 | 77,787 | 200.6 | 12.5 | 0.07 |
+| getpipe | 64 | 89,707 | 703.4 | 11.0 | 0.02 |
+| setpipe | 1 | 1,976 | 496.4 | 496.4 | 5.25 |
+| setpipe | 4 | 2,028 | 1974.1 | 493.5 | 4.49 |
+| setpipe | 16 | 2,107 | 7588.4 | 474.3 | 4.29 |
+| setpipe | 64 | 2,197 | 29288.5 | 457.6 | 4.24 |
