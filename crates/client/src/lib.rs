@@ -9,7 +9,7 @@
 //! Bulk replies are limited to the server's 64 MiB hard value limit.
 
 use kv_protocol::{FrameReader, MAX_REPLY_BYTES, Request, Response};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -139,10 +139,21 @@ impl Client {
         let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
         let mut reader = FrameReader::new(false, MAX_REPLY_BYTES);
         loop {
-            let bytes = reader.read_target();
-            let len = bytes.len();
-            self.read_exact_until(bytes, deadline)?;
-            if reader.advance(len, |_| Ok(())).map_err(invalid)? {
+            if self.reader.buffer().is_empty() {
+                self.reader
+                    .get_ref()
+                    .set_read_timeout(Some(time_left(deadline)?))?;
+            }
+            let buf = match self.reader.fill_buf() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if buf.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let (consumed, done) = reader.feed(buf, |_| Ok(())).map_err(invalid)?;
+            self.reader.consume(consumed);
+            if done {
                 break;
             }
         }
@@ -152,23 +163,6 @@ impl Client {
             Response::Value(Some(value)) => Ok(Reply::Bulk(Some(kv_protocol::copy_bytes(value)?))),
             Response::Error(error) => Ok(Reply::Error(error.to_owned())),
         }
-    }
-
-    fn read_exact_until(&mut self, mut bytes: &mut [u8], deadline: Instant) -> io::Result<()> {
-        while !bytes.is_empty() {
-            self.reader
-                .get_ref()
-                .set_read_timeout(Some(time_left(deadline)?))?;
-            let count = match self.reader.read(bytes) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => result?,
-            };
-            if count == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            bytes = &mut bytes[count..];
-        }
-        Ok(())
     }
 }
 

@@ -133,26 +133,15 @@ fn decoders_share_the_byte_budget_and_release_incomplete_uploads() -> Result<()>
     let engine = Engine::start(config(&data.0, &["--inflight-bytes", "64"])?)?;
     let store = engine.store();
     let mut held = store.decoder();
-    for &byte in b"*1\r\n$53\r\n" {
-        held.read_target()[0] = byte;
-        assert!(held.advance(1)?.is_none());
-    }
-    assert_eq!(held.read_target().len(), 55);
+    let (consumed, command) = held.feed(b"*1\r\n$53\r\n");
+    assert_eq!(consumed, 9);
+    assert!(command?.is_none());
     assert_eq!(store.reserve().add(1), Err(Rejection::Busy));
     let mut other = store.decoder();
-    let mut failure = None;
-    for &byte in b"*1\r\n" {
-        other.read_target()[0] = byte;
-        match other.advance(1) {
-            Ok(None) => {}
-            Ok(Some(_)) => panic!("second decoder bypassed the global byte budget"),
-            Err(error) => {
-                failure = Some(error);
-                break;
-            }
-        }
-    }
-    let error = failure.ok_or("second decoder should reject before its body")?;
+    let (_, step) = other.feed(b"*1\r\n");
+    let error = step
+        .err()
+        .ok_or("second decoder should reject before its body")?;
     assert_eq!(error.reason, Rejection::Busy);
     assert!(error.close);
     drop((held, other));
@@ -164,8 +153,9 @@ fn decoders_share_the_byte_budget_and_release_incomplete_uploads() -> Result<()>
         let mut decoder = store.decoder();
         let mut command = None;
         for (offset, &byte) in frame[..end].iter().enumerate() {
-            decoder.read_target()[0] = byte;
-            command = decoder.advance(1)?;
+            let (consumed, step) = decoder.feed(&[byte]);
+            assert_eq!(consumed, 1);
+            command = step?;
             assert_eq!(command.is_some(), offset + 1 == frame.len());
         }
         assert_eq!(decoder.eof().is_some(), end > 0 && end < frame.len());

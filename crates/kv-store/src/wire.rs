@@ -23,7 +23,7 @@ impl std::fmt::Display for DecodeError {
 }
 impl std::error::Error for DecodeError {}
 
-/// One frame. Transports fill `read_target` and report bytes with `advance`.
+/// One frame. Transports feed buffered slices and consume the reported byte count.
 pub struct Decoder {
     reservation: Reservation,
     frame_reservation: Reservation,
@@ -45,29 +45,29 @@ impl Decoder {
         }
     }
 
-    pub fn read_target(&mut self) -> &mut [u8] {
-        self.frame.read_target()
+    pub fn feed(&mut self, input: &[u8]) -> (usize, Result<Option<Command>, DecodeError>) {
+        let (consumed, done) = match self.frame.feed(input, |bytes| {
+            self.frame_reservation
+                .add(bytes)
+                .map_err(|_| FrameError::Busy)
+        }) {
+            Ok(step) => step,
+            Err(error) => {
+                let reason = match error {
+                    FrameError::Invalid => Rejection::InvalidRequest,
+                    FrameError::TooLarge => Rejection::TooLarge,
+                    FrameError::Busy => Rejection::Busy,
+                };
+                return (0, Err(reason.into()));
+            }
+        };
+        if !done {
+            return (consumed, Ok(None));
+        }
+        (consumed, self.finish_frame().map(Some))
     }
 
-    pub fn advance(&mut self, read: usize) -> Result<Option<Command>, DecodeError> {
-        if read == 0 {
-            return Ok(None);
-        }
-        let done = self
-            .frame
-            .advance(read, |bytes| {
-                self.frame_reservation
-                    .add(bytes)
-                    .map_err(|_| FrameError::Busy)
-            })
-            .map_err(|error| match error {
-                FrameError::Invalid => Rejection::InvalidRequest,
-                FrameError::TooLarge => Rejection::TooLarge,
-                FrameError::Busy => Rejection::Busy,
-            })?;
-        if !done {
-            return Ok(None);
-        }
+    fn finish_frame(&mut self) -> Result<Command, DecodeError> {
         let request = self.frame.decode_request().map_err(|_| DecodeError {
             reason: Rejection::InvalidRequest,
             close: false,
@@ -84,13 +84,13 @@ impl Decoder {
         self.reservation
             .add(key.len() + value.map_or(0, <[u8]>::len))?;
         let key = Key::new(copy_bytes(key)?)?;
-        Ok(Some(match value {
+        Ok(match value {
             Some(value) => Command::Set {
                 key,
                 value: Value::new(copy_bytes(value)?)?,
             },
             None => Command::Get { key },
-        }))
+        })
     }
 
     pub fn into_reservation(self) -> Reservation {

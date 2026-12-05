@@ -5,8 +5,9 @@ use kv_protocol::{FrameError, FrameReader, Request, Response};
 fn feed(reader: &mut FrameReader, bytes: &[u8]) -> Result<bool, FrameError> {
     let mut done = false;
     for &byte in bytes {
-        reader.read_target()[0] = byte;
-        done = reader.advance(1, |_| Ok(()))?;
+        let (consumed, step) = reader.feed(&[byte], |_| Ok(()))?;
+        assert_eq!(consumed, 1);
+        done = step;
     }
     Ok(done)
 }
@@ -157,13 +158,15 @@ fn unsafe_shapes_and_lengths_are_rejected_before_body_allocation() {
     }
     let mut reader = FrameReader::new(true, 1024);
     assert!(feed(&mut reader, b"*1\r\n").is_ok());
-    for byte in b"$100\r" {
-        reader.read_target()[0] = *byte;
-        assert!(reader.advance(1, |_| Ok(())).is_ok());
-    }
-    reader.read_target()[0] = b'\n';
     assert_eq!(
-        reader.advance(1, |_| Err(FrameError::Busy)),
+        reader.feed(b"$100\r\n", |_| Err(FrameError::Busy)),
         Err(FrameError::Busy)
     );
+
+    let mut pipelined = FrameReader::new(true, 1024);
+    let two_frames = b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n*2\r\n$3\r\nGET\r\n$1\r\nb\r\n";
+    let (consumed, done) = pipelined.feed(two_frames, |_| Ok(())).unwrap_or((0, false));
+    assert!(done);
+    assert_eq!(consumed, 20);
+    assert_eq!(pipelined.decode_request(), Ok(Request::Get(b"a")));
 }

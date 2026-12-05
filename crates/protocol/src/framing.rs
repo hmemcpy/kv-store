@@ -33,43 +33,59 @@ impl FrameReader {
         }
     }
 
-    pub fn read_target(&mut self) -> &mut [u8] {
-        if self.done {
-            &mut []
-        } else if self.body {
-            &mut self.bytes[self.read..]
-        } else {
-            &mut self.header[self.header_len..self.header_len + 1]
-        }
-    }
-
     pub fn is_partial(&self) -> bool {
         !self.done && (self.header_len != 0 || !self.bytes.is_empty())
     }
 
-    pub fn advance(
+    /// Consumes bytes from `input` without reading past the end of this frame.
+    /// Returns `(consumed, complete)`.
+    pub fn feed(
         &mut self,
-        count: usize,
+        mut input: &[u8],
         mut reserve: impl FnMut(usize) -> Result<(), FrameError>,
-    ) -> Result<bool, FrameError> {
-        if count == 0 || count > self.read_target().len() {
-            return Err(FrameError::Invalid);
-        }
-        if self.body {
-            self.read += count;
-            if self.read == self.bytes.len() {
-                if !self.bytes.ends_with(b"\r\n") {
-                    return Err(FrameError::Invalid);
+    ) -> Result<(usize, bool), FrameError> {
+        let mut consumed = 0;
+        while !self.done && !input.is_empty() {
+            if self.body {
+                let need = self.bytes.len() - self.read;
+                let take = need.min(input.len());
+                self.bytes[self.read..self.read + take].copy_from_slice(&input[..take]);
+                self.read += take;
+                consumed += take;
+                input = &input[take..];
+                if self.read == self.bytes.len() {
+                    if !self.bytes.ends_with(b"\r\n") {
+                        return Err(FrameError::Invalid);
+                    }
+                    self.body = false;
+                    self.remaining -= 1;
+                    self.done = self.remaining == 0;
                 }
-                self.body = false;
-                self.remaining -= 1;
-                self.done = self.remaining == 0;
+            } else {
+                let room = MAX_HEADER_BYTES - self.header_len;
+                let max_take = room.min(input.len());
+                let (take, has_lf) = match input[..max_take].iter().position(|&b| b == b'\n') {
+                    Some(pos) => (pos + 1, true),
+                    None => (max_take, false),
+                };
+                self.header[self.header_len..self.header_len + take]
+                    .copy_from_slice(&input[..take]);
+                self.header_len += take;
+                consumed += take;
+                input = &input[take..];
+                self.process_header(has_lf, &mut reserve)?;
             }
-            return Ok(self.done);
         }
-        self.header_len += count;
+        Ok((consumed, self.done))
+    }
+
+    fn process_header(
+        &mut self,
+        has_lf: bool,
+        reserve: &mut impl FnMut(usize) -> Result<(), FrameError>,
+    ) -> Result<(), FrameError> {
         let header = &self.header[..self.header_len];
-        if self.bytes.len() + header.len() > self.limit {
+        if self.bytes.len() + 1 > self.limit {
             return Err(FrameError::TooLarge);
         }
         let marker = header[0];
@@ -80,14 +96,20 @@ impl FrameReader {
         {
             return Err(FrameError::Invalid);
         }
-        if !header.ends_with(b"\r\n") {
-            if header.ends_with(b"\n") || (header.len() > 1 && header[header.len() - 2] == b'\r') {
+        if self.bytes.len() + header.len() > self.limit {
+            return Err(FrameError::TooLarge);
+        }
+        if !has_lf {
+            if header[..header.len() - 1].contains(&b'\r') {
                 return Err(FrameError::Invalid);
             }
             if header.len() == MAX_HEADER_BYTES {
                 return Err(FrameError::TooLarge);
             }
-            return Ok(false);
+            return Ok(());
+        }
+        if !header.ends_with(b"\r\n") || header[..header.len() - 2].contains(&b'\r') {
+            return Err(FrameError::Invalid);
         }
         let content = &header[1..header.len() - 2];
         let null = !self.request && marker == b'$' && content == b"-1";
@@ -144,7 +166,7 @@ impl FrameReader {
         } else {
             self.done = true;
         }
-        Ok(self.done)
+        Ok(())
     }
 
     pub fn decode_request(&self) -> Result<Request<'_>, FrameError> {

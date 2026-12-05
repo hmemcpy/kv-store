@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{oneshot, watch},
     task::JoinSet,
@@ -131,22 +131,21 @@ async fn connection(
         let read_frame = async {
             loop {
                 if store.is_stopping() {
-                    return Ok(None);
+                    return io::Result::Ok(None);
                 }
-                if Instant::now() >= deadline {
-                    return Err(io::Error::from(io::ErrorKind::TimedOut));
-                }
-                let count = match wire.read(decoder.read_target()).await {
+                let buf = match wire.fill_buf().await {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     result => result?,
                 };
-                if count == 0 {
+                if buf.is_empty() {
                     if store.is_stopping() {
                         return Ok(None);
                     }
                     return Ok(decoder.eof().map(Err));
                 }
-                match decoder.advance(count) {
+                let (consumed, step) = decoder.feed(buf);
+                wire.consume(consumed);
+                match step {
                     Ok(None) => {}
                     Ok(Some(command)) => return Ok(Some(Ok(command))),
                     Err(error) => return Ok(Some(Err(error))),

@@ -142,12 +142,12 @@ fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result
                 return Ok(());
             }
             wire.get_ref().time_left()?;
-            let read = match wire.read(decoder.read_target()) {
-                Ok(read) => read,
+            let buf = match wire.fill_buf() {
+                Ok(buf) => buf,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             };
-            if read == 0 {
+            if buf.is_empty() {
                 if store.is_stopping() {
                     return Ok(());
                 }
@@ -157,7 +157,9 @@ fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result
                 drop(decoder);
                 break (Reply::Error(error.reason.into()), error.close);
             }
-            match decoder.advance(read) {
+            let (consumed, step) = decoder.feed(buf);
+            wire.consume(consumed);
+            match step {
                 Ok(None) => {}
                 Ok(Some(Command::Get { key })) => {
                     drop(decoder);
