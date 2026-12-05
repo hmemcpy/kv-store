@@ -3,7 +3,7 @@ use crate::{
     disk::Directory,
     format,
     map::Tenant,
-    writer::{Job, Writer},
+    writer::{QueuedSet, Writer},
 };
 use std::{
     io,
@@ -35,7 +35,7 @@ struct Core {
     inflight: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
     disabled: Arc<AtomicBool>,
-    admission: Mutex<Option<SyncSender<Job>>>,
+    admission: Mutex<Option<SyncSender<QueuedSet>>>,
 }
 
 /// Holds the response's byte charge and an immutable value, without a map lock.
@@ -162,7 +162,7 @@ impl Store {
         ) {
             return Err(Rejection::Busy);
         }
-        let job = Job {
+        let job = QueuedSet {
             tenant: Arc::clone(&self.1),
             key,
             value,

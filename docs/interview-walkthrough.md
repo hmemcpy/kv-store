@@ -149,7 +149,7 @@ These links pin the server code used in the walkthrough. The relative links go t
 | What to show | Where |
 | --- | --- |
 | Byte keys and values, commands, and write errors | [Types and error enums][write-errors] |
-| A queued write's key, value, memory reservation, and callback | [`Job`][writer-job] |
+| A queued write's key, value, memory reservation, and callback | [`QueuedSet` and `WriteJob`](../crates/kv-store/src/writer.rs) |
 | Where the writer takes work that is already waiting | [`Batch::drain`][writer-batch] |
 | Append, sync, update the map, and call back | [`Writer::process`][writer-order] |
 | Find the value and release the read lock | [`Tenant::get`][map-get] and [`ReadLease`][read-lease] |
@@ -183,7 +183,6 @@ Describe the parts you actually used it for and what you checked yourself. Pick 
 [trace]: https://github.com/hmemcpy/kv-store/blob/539ea658af2f9fb808ae28c5128cb13e0b2a90a7/docs/results/throughput-exploration/results/trace-pipeline.txt
 [pipeline]: https://github.com/hmemcpy/kv-store/blob/539ea658af2f9fb808ae28c5128cb13e0b2a90a7/docs/results/throughput-exploration/results/pipelined-sets-servers.txt
 [write-errors]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/lib.rs#L28-L53
-[writer-job]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/writer.rs#L21-L29
 [writer-batch]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/writer.rs#L37-L72
 [writer-order]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/writer.rs#L208-L220
 [map-get]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/map.rs#L53-L67

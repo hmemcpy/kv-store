@@ -20,7 +20,7 @@ use std::{
 
 pub(crate) type ReplyTo = Box<dyn FnOnce(Result<(), WriteError>) + Send>;
 
-pub(crate) struct Job {
+pub(crate) struct QueuedSet {
     pub(crate) tenant: Arc<Tenant>,
     pub(crate) key: Key,
     pub(crate) value: Value,
@@ -28,20 +28,25 @@ pub(crate) struct Job {
     pub(crate) result: ReplyTo,
 }
 
-impl Job {
+impl QueuedSet {
     pub(crate) fn encoded_len(&self) -> usize {
         format::record_len(&self.key, &self.value)
     }
 }
 
 struct Batch {
-    first: Job,
-    rest: Vec<Job>,
+    first: QueuedSet,
+    rest: Vec<QueuedSet>,
     bytes: usize,
 }
 
 impl Batch {
-    fn drain(first: Job, rx: &Receiver<Job>, pending: &mut Option<Job>, config: &Config) -> Self {
+    fn drain(
+        first: QueuedSet,
+        rx: &Receiver<QueuedSet>,
+        pending: &mut Option<QueuedSet>,
+        config: &Config,
+    ) -> Self {
         let mut bytes = first.encoded_len();
         let mut rest = Vec::new();
         while bytes < config.batch {
@@ -56,19 +61,20 @@ impl Batch {
         }
         Self { first, rest, bytes }
     }
-    fn iter(&self) -> impl Iterator<Item = &Job> {
+    fn iter(&self) -> impl Iterator<Item = &QueuedSet> {
         std::iter::once(&self.first).chain(&self.rest)
     }
-    fn into_jobs(self) -> impl Iterator<Item = Job> {
+    fn into_sets(self) -> impl Iterator<Item = QueuedSet> {
         std::iter::once(self.first).chain(self.rest)
     }
 }
 
-struct Prepared {
+/// A SET that passed the batch checks and is ready to append.
+struct WriteJob {
     key: Key,
     value: SharedValue,
     reservation: Reservation,
-    result: ReplyTo,
+    on_complete: ReplyTo,
 }
 
 pub(crate) struct Writer {
@@ -118,7 +124,7 @@ impl Writer {
         &self.registry
     }
 
-    pub(crate) fn run(mut self, rx: Receiver<Job>) {
+    pub(crate) fn run(mut self, rx: Receiver<QueuedSet>) {
         let mut pending = None;
         loop {
             let first = match pending.take() {
@@ -139,8 +145,8 @@ impl Writer {
         }
     }
 
-    fn reject_job(&self, job: Job, reason: Rejection) {
-        let Job { result, .. } = job;
+    fn reject_set(&self, job: QueuedSet, reason: Rejection) {
+        let QueuedSet { result, .. } = job;
         self.receipt(result, Err(reason.into()));
     }
 
@@ -157,8 +163,8 @@ impl Writer {
     fn process(&mut self, batch: Batch) {
         debug_assert!(batch.bytes <= self.config.batch);
         if self.disabled.load(Acquire) {
-            for job in batch.into_jobs() {
-                self.reject_job(job, Rejection::WritesUnavailable);
+            for job in batch.into_sets() {
+                self.reject_set(job, Rejection::WritesUnavailable);
             }
             return;
         }
@@ -166,55 +172,55 @@ impl Writer {
         let plan = match self.plan(&tenant, &batch) {
             Ok(plan) => plan,
             Err(()) => {
-                for job in batch.into_jobs() {
-                    self.reject_job(job, Rejection::WritesUnavailable);
+                for job in batch.into_sets() {
+                    self.reject_set(job, Rejection::WritesUnavailable);
                 }
                 return;
             }
         };
-        let mut prepared = Vec::new();
-        for (job, decision) in batch.into_jobs().zip(plan.decisions) {
+        let mut writes = Vec::new();
+        for (job, decision) in batch.into_sets().zip(plan.decisions) {
             if let Err(reason) = decision {
-                self.reject_job(job, reason);
+                self.reject_set(job, reason);
             } else {
-                let Job {
+                let QueuedSet {
                     key,
                     value,
                     reservation,
                     result,
                     ..
                 } = job;
-                prepared.push(Prepared {
+                writes.push(WriteJob {
                     key,
                     value: Arc::new(value),
                     reservation,
-                    result,
+                    on_complete: result,
                 });
             }
         }
-        if prepared.is_empty() {
+        if writes.is_empty() {
             return;
         }
-        let mut replies = Vec::with_capacity(prepared.len());
-        let release = |Prepared {
+        let mut replies = Vec::with_capacity(writes.len());
+        let release = |WriteJob {
                            key,
                            value,
                            reservation,
-                           result,
+                           on_complete,
                        }| {
             drop((key, value, reservation));
-            result
+            on_complete
         };
-        let result = self.append(tenant.id, &prepared).and_then(|()| {
+        let result = self.append(tenant.id, &writes).and_then(|()| {
             self.sync_log().map_err(|()| WriteError::OutcomeUnknown)?;
-            if !self.publish(&tenant, &mut prepared, plan.tenant_logical) {
+            if !self.publish(&tenant, &mut writes, plan.tenant_logical) {
                 return Err(WriteError::OutcomeUnknown);
             }
             self.logical = plan.node_logical;
-            replies.extend(prepared.drain(..).map(release));
+            replies.extend(writes.drain(..).map(release));
             Ok(())
         });
-        replies.extend(prepared.into_iter().map(release));
+        replies.extend(writes.into_iter().map(release));
         for tx in replies {
             self.receipt(tx, result);
         }
@@ -283,10 +289,10 @@ impl Writer {
         })
     }
 
-    fn append(&mut self, tenant: TenantId, jobs: &[Prepared]) -> Result<(), WriteError> {
+    fn append(&mut self, tenant: TenantId, writes: &[WriteJob]) -> Result<(), WriteError> {
         let append = {
             let mut out = BufWriter::with_capacity(64 << 10, &mut self.log);
-            let result = encode(&mut out, tenant, jobs).and_then(|()| out.flush());
+            let result = write_records(&mut out, tenant, writes).and_then(|()| out.flush());
             // BufWriter::drop would retry buffered writes after a failed flush.
             let _ = out.into_parts();
             result
@@ -305,12 +311,12 @@ impl Writer {
         Ok(())
     }
 
-    fn publish(&self, tenant: &Tenant, prepared: &mut [Prepared], logical: usize) -> bool {
+    fn publish(&self, tenant: &Tenant, writes: &mut [WriteJob], logical: usize) -> bool {
         let result = tenant.write(|index| {
-            for job in prepared {
+            for write in writes {
                 index.insert(
-                    std::mem::replace(&mut job.key, Key(Box::default())),
-                    job.value.clone(),
+                    std::mem::replace(&mut write.key, Key(Box::default())),
+                    write.value.clone(),
                 );
             }
         });
@@ -339,9 +345,9 @@ fn quota(current: usize, remove: usize, add: usize, limit: usize) -> Result<usiz
     Ok(after)
 }
 
-fn encode(out: &mut impl Write, tenant: TenantId, jobs: &[Prepared]) -> io::Result<()> {
-    for job in jobs {
-        format::write_record(out, tenant, &job.key, &job.value)?;
+fn write_records(out: &mut impl Write, tenant: TenantId, writes: &[WriteJob]) -> io::Result<()> {
+    for write in writes {
+        format::write_record(out, tenant, &write.key, &write.value)?;
     }
     Ok(())
 }

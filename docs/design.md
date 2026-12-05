@@ -28,13 +28,13 @@ Batching shares one sync among writes but does not make them a transaction. Writ
 
 `Engine` recovers the store, starts the writer, and stops it at shutdown. Connections get a `Store` handle for the configured tenant. The handles share the queue and limits. While the server runs, only the writer appends records and changes values.
 
-A queued `Job` owns its key, value, tenant handle, memory reservation, and callback. `Store::try_set` returns immediately with either acceptance or rejection. For an accepted job the writer calls the callback once with the result. The callback must return without blocking the writer. Rejected jobs never invoke it.
+A `QueuedSet` owns its key, value, tenant handle, memory reservation, and callback. `Store::try_set` returns immediately with either acceptance or rejection. If `try_set` rejects a SET, it skips the callback. Once a SET is queued, the writer calls the callback with the result, even if a later batch check rejects the SET. The callback must return without blocking the writer. The writer turns SETs that pass the batch checks into `WriteJob` values for append and sync.
 
 The TCP adapters use a channel inside that callback to deliver the result to their connection worker. Dropping the receiver or disconnecting does not cancel the SET.
 
 The OS-backed directory lock stays held through recovery and serving. A persistent `LOCK` file is not proof of ownership; the OS lock is. Orderly shutdown stops admission, releases idle connection workers, drains accepted jobs, and joins the writer. It can still wait for a stuck filesystem operation.
 
-**Implementation:** [Engine and Store](../crates/kv-store/src/engine.rs), [Job and Writer](../crates/kv-store/src/writer.rs), [directory lock](../crates/kv-store/src/disk.rs).
+**Implementation:** [Engine and Store](../crates/kv-store/src/engine.rs), [QueuedSet, WriteJob, and Writer](../crates/kv-store/src/writer.rs), [directory lock](../crates/kv-store/src/disk.rs).
 
 ## Protocol and types
 
