@@ -5,7 +5,7 @@ These are the rules the server promises to follow. See [why it works this way](a
 ## Scope and assumptions
 
 - One node serves GET and unconditional SET over TCP, bound only to loopback.
-- All local clients are trusted. Each server uses one configured tenant ID. Stored records retain their tenant IDs, and recovery rebuilds all tenants.
+- All local clients are trusted. Each server uses one configured tenant ID. Stored records retain their tenant IDs, and recovery loads the configured tenant's map while counting other tenants' live bytes toward the node quota.
 - Keys and values are bytes; empty is valid. The live dataset fits in RAM.
 - Successful file and directory syncs must preserve data across restart or crash. Arbitrary later disk damage is outside that assumption.
 - `append.aof` grows without an application cap. Compaction, rollover, format migration, authentication, replication, and automatic retries are not implemented.
@@ -28,7 +28,7 @@ Batching shares one sync among writes but does not make them a transaction. Writ
 
 `Engine` recovers the store, starts the writer, and stops it at shutdown. Connections get a `Store` handle for the configured tenant. The handles share the queue and limits. While the server runs, only the writer appends records and changes values.
 
-A `QueuedSet` owns its key, value, tenant handle, memory reservation, and callback. `Store::try_set` returns immediately with either acceptance or rejection. If `try_set` rejects a SET, it skips the callback. Once a SET is queued, the writer calls the callback with the result, even if a later batch check rejects the SET. The callback must return without blocking the writer. The writer turns SETs that pass the batch checks into `WriteJob` values for append and sync.
+A `QueuedSet` owns its key, value, memory reservation, and callback. `Store::try_set` returns immediately with either acceptance or rejection. If `try_set` rejects a SET, it skips the callback. Once a SET is queued, the writer calls the callback with the result, even if a later batch check rejects the SET. The callback must return without blocking the writer. The writer turns SETs that pass the batch checks into `WriteJob` values for append and sync.
 
 The TCP adapters use a channel inside that callback to deliver the result to their connection worker. Dropping the receiver or disconnecting does not cancel the SET.
 

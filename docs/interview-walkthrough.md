@@ -136,7 +136,7 @@ kv> GET missing
 
 **What would you take out or add next?**
 
-“I'd start by reclaiming log space. Then I'd revisit pipelined SETs. For a single-tenant demo I'd consider dropping tenant IDs and the extra maps, but that would change the record format. A supervisor that needs an orderly drain should send the stdin command today. Unix termination signals end the process without a drain.”
+“I'd start by reclaiming log space. Then I'd revisit pipelined SETs. For a single-tenant demo I'd consider dropping tenant IDs from the record format, though recovery already avoids keeping other tenants' values in memory. A supervisor that needs an orderly drain should send the stdin command today. Unix termination signals end the process without a drain.”
 
 **Why write code if the assignment only asked for a design?**
 

@@ -64,11 +64,7 @@ impl Engine {
             Arc::clone(&stopping),
             Arc::clone(&disabled),
         )?;
-        let tenant = writer
-            .registry()
-            .get(&config.tenant)
-            .cloned()
-            .ok_or_else(|| format::invalid("configured tenant missing"))?;
+        let tenant = writer.tenant();
         let (tx, rx) = mpsc::sync_channel(config.queue);
         let worker = thread::Builder::new()
             .name("kv-writer".into())
@@ -159,7 +155,6 @@ impl Store {
             return Err(Rejection::Busy);
         }
         let job = QueuedSet {
-            tenant: Arc::clone(&self.1),
             key,
             value,
             reservation,

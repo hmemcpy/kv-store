@@ -12,7 +12,7 @@ use std::{
         Arc,
         atomic::{
             AtomicBool,
-            Ordering::{Acquire, Relaxed, Release},
+            Ordering::{Acquire, Release},
         },
         mpsc::Receiver,
     },
@@ -21,7 +21,6 @@ use std::{
 pub(crate) type ReplyTo = Box<dyn FnOnce(Result<(), WriteError>) + Send>;
 
 pub(crate) struct QueuedSet {
-    pub(crate) tenant: Arc<Tenant>,
     pub(crate) key: Key,
     pub(crate) value: Value,
     pub(crate) reservation: Reservation,
@@ -52,7 +51,7 @@ impl Batch {
         while bytes < config.batch {
             let Ok(job) = rx.try_recv() else { break };
             let len = job.encoded_len();
-            if len > config.batch - bytes || job.tenant.id != first.tenant.id {
+            if len > config.batch - bytes {
                 *pending = Some(job);
                 break;
             }
@@ -82,9 +81,9 @@ pub(crate) struct Writer {
     config: Arc<Config>,
     stopping: Arc<AtomicBool>,
     disabled: Arc<AtomicBool>,
-    // Keeps recovered tenants other than the configured tenant resident.
-    registry: HashMap<TenantId, Arc<Tenant>>,
-    logical: usize,
+    tenant: Arc<Tenant>,
+    tenant_logical: usize,
+    node_logical: usize,
     log: File,
 }
 
@@ -95,33 +94,58 @@ impl Writer {
         stopping: Arc<AtomicBool>,
         disabled: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        let mut recovered: HashMap<TenantId, Recovered> = HashMap::new();
+        let mut configured = Recovered::default();
+        // Track non-configured tenants only long enough to count their live bytes toward node_quota.
+        let mut other_keys = HashMap::<(TenantId, Key), usize>::new();
+        let mut other_logical = 0usize;
         let log = dir.recover(|record: VerifiedRecord| {
             let (id, key, value) = record.into_parts();
-            if !recovered.contains_key(&id) {
-                recovered.try_reserve(1).map_err(io::Error::other)?;
+            if id == config.tenant {
+                return configured.apply(key, value);
             }
-            recovered.entry(id).or_default().apply(key, value)
+            let val_len = value.as_bytes().len();
+            let pair = (id, key);
+            if let Some(old_len) = other_keys.get_mut(&pair) {
+                other_logical = (other_logical - *old_len)
+                    .checked_add(val_len)
+                    .ok_or_else(|| format::invalid("node quota accounting overflow"))?;
+                *old_len = val_len;
+            } else {
+                let added = pair
+                    .1
+                    .as_bytes()
+                    .len()
+                    .checked_add(val_len)
+                    .ok_or_else(|| format::invalid("node quota accounting overflow"))?;
+                let next = other_logical
+                    .checked_add(added)
+                    .ok_or_else(|| format::invalid("node quota accounting overflow"))?;
+                other_keys.try_reserve(1).map_err(io::Error::other)?;
+                other_keys.insert(pair, val_len);
+                other_logical = next;
+            }
+            Ok(())
         })?;
-        recovered.entry(config.tenant).or_default();
-        let logical = recovered
-            .values()
-            .try_fold(0usize, |total, map| total.checked_add(map.logical))
+        drop(other_keys);
+        let tenant_logical = configured.logical;
+        let node_logical = tenant_logical
+            .checked_add(other_logical)
             .ok_or_else(|| format::invalid("node quota accounting overflow"))?;
-        let registry = Tenant::registry(recovered);
+        let tenant = Tenant::new(config.tenant, configured.values);
         Ok(Self {
             _dir: dir,
             config,
             stopping,
             disabled,
-            registry,
-            logical,
+            tenant,
+            tenant_logical,
+            node_logical,
             log,
         })
     }
 
-    pub(crate) fn registry(&self) -> &HashMap<TenantId, Arc<Tenant>> {
-        &self.registry
+    pub(crate) fn tenant(&self) -> Arc<Tenant> {
+        Arc::clone(&self.tenant)
     }
 
     pub(crate) fn run(mut self, rx: Receiver<QueuedSet>) {
@@ -168,8 +192,7 @@ impl Writer {
             }
             return;
         }
-        let tenant = Arc::clone(&batch.first.tenant);
-        let plan = match self.plan(&tenant, &batch) {
+        let plan = match self.plan(&batch) {
             Ok(plan) => plan,
             Err(()) => {
                 for job in batch.into_sets() {
@@ -188,7 +211,6 @@ impl Writer {
                     value,
                     reservation,
                     result,
-                    ..
                 } = job;
                 writes.push(WriteJob {
                     key,
@@ -211,12 +233,14 @@ impl Writer {
             drop((key, value, reservation));
             on_complete
         };
-        let result = self.append(tenant.id, &writes).and_then(|()| {
+        let tenant_id = self.tenant.id;
+        let result = self.append(tenant_id, &writes).and_then(|()| {
             self.sync_log().map_err(|()| WriteError::OutcomeUnknown)?;
-            if !self.publish(&tenant, &mut writes, plan.tenant_logical) {
+            if !self.publish(&mut writes) {
                 return Err(WriteError::OutcomeUnknown);
             }
-            self.logical = plan.node_logical;
+            self.tenant_logical = plan.tenant_logical;
+            self.node_logical = plan.node_logical;
             replies.extend(writes.drain(..).map(release));
             Ok(())
         });
@@ -226,12 +250,12 @@ impl Writer {
         }
     }
 
-    fn plan(&self, tenant: &Tenant, batch: &Batch) -> Result<Plan, ()> {
-        let mut tenant_logical = tenant.logical.load(Relaxed);
-        let mut node_logical = self.logical;
+    fn plan(&self, batch: &Batch) -> Result<Plan, ()> {
+        let mut tenant_logical = self.tenant_logical;
+        let mut node_logical = self.node_logical;
         let mut prior = HashMap::<&[u8], usize>::new();
         let mut new_keys = 0;
-        let decisions = tenant.look(|index| {
+        let decisions = self.tenant.look(|index| {
             batch
                 .iter()
                 .map(|job| {
@@ -266,7 +290,7 @@ impl Writer {
             return Err(());
         };
         if new_keys != 0 {
-            let reserved = tenant.reserve(new_keys);
+            let reserved = self.tenant.reserve(new_keys);
             if let Err(reason) = reserved {
                 if reason == Rejection::WritesUnavailable {
                     self.integrity_failure("reserving map capacity");
@@ -312,8 +336,8 @@ impl Writer {
         Ok(())
     }
 
-    fn publish(&self, tenant: &Tenant, writes: &mut [WriteJob], logical: usize) -> bool {
-        let result = tenant.write(|index| {
+    fn publish(&self, writes: &mut [WriteJob]) -> bool {
+        let result = self.tenant.write(|index| {
             for write in writes {
                 index.insert(
                     std::mem::replace(&mut write.key, Key(Box::default())),
@@ -325,7 +349,6 @@ impl Writer {
             self.integrity_failure("publication");
             return false;
         }
-        tenant.logical.store(logical, Relaxed);
         true
     }
 }

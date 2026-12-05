@@ -1,8 +1,8 @@
-use crate::{Key, Rejection, Reservation, SharedValue, TenantId, Value};
+use crate::{Key, Rejection, Reservation, SharedValue, TenantId, Value, format};
 use std::{
     collections::HashMap,
     io,
-    sync::{Arc, RwLock, atomic::AtomicUsize},
+    sync::{Arc, RwLock},
 };
 
 #[derive(Default)]
@@ -13,11 +13,23 @@ pub(crate) struct Recovered {
 
 impl Recovered {
     pub(crate) fn apply(&mut self, key: Key, value: Value) -> io::Result<()> {
+        let val_len = value.as_bytes().len();
         let logical = if let Some(old) = self.values.get(&key) {
-            self.logical - old.as_bytes().len() + value.as_bytes().len()
+            (self.logical - old.as_bytes().len())
+                .checked_add(val_len)
+                .ok_or_else(|| format::invalid("tenant quota accounting overflow"))?
         } else {
+            let added = key
+                .as_bytes()
+                .len()
+                .checked_add(val_len)
+                .ok_or_else(|| format::invalid("tenant quota accounting overflow"))?;
+            let next = self
+                .logical
+                .checked_add(added)
+                .ok_or_else(|| format::invalid("tenant quota accounting overflow"))?;
             self.values.try_reserve(1).map_err(io::Error::other)?;
-            self.logical + key.as_bytes().len() + value.as_bytes().len()
+            next
         };
         self.values.insert(key, Arc::new(value));
         self.logical = logical;
@@ -27,27 +39,15 @@ impl Recovered {
 
 pub(crate) struct Tenant {
     pub(crate) id: TenantId,
-    pub(crate) logical: AtomicUsize,
     index: RwLock<HashMap<Key, SharedValue>>,
 }
 
 impl Tenant {
-    pub(crate) fn registry(
-        recovered: HashMap<TenantId, Recovered>,
-    ) -> HashMap<TenantId, Arc<Self>> {
-        recovered
-            .into_iter()
-            .map(|(id, Recovered { values, logical })| {
-                (
-                    id,
-                    Arc::new(Self {
-                        id,
-                        logical: AtomicUsize::new(logical),
-                        index: RwLock::new(values),
-                    }),
-                )
-            })
-            .collect()
+    pub(crate) fn new(id: TenantId, values: HashMap<Key, SharedValue>) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            index: RwLock::new(values),
+        })
     }
 
     pub(crate) fn get(

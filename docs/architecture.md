@@ -53,7 +53,7 @@ The PDF leaves the transport and encoding open:
 
 **What does buffering cost?** Each bulk argument is read directly into its final buffer and moved into `Key`/`Value` without a second copy, so a SET needs only its framed size plus a small per-connection read buffer. Once decoded, the reservation shrinks to the key and value bytes while the SET waits in the writer queue. For a reply, status and error lines come from static slices and value replies stream the shared `Arc<Value>` directly with vectored I/O, so GET charges only the retained value itself. Small frame metadata adds fixed per-connection overhead.
 
-**Does a tenant ID provide security?** No. It separates stored names, but every connection receives the configured ID. Recovery retains other tenants' data too. Untrusted access would need authentication and a way to bind each connection to its tenant.
+**Does a tenant ID provide security?** No. It separates stored names in the log, and every connection uses the configured ID. Recovery keeps only the configured tenant's values in memory and counts other tenants' live bytes toward the node quota before discarding them, so restarting with another tenant ID still finds its records on disk. Untrusted access would need authentication and a way to bind each connection to its tenant.
 
 **Is there a client?** The [blocking client](../crates/client/src/lib.rs) connects over TCP and provides `get` and `set`. The [console](../crates/client/src/main.rs) uses clap and anyhow; its [command parser](../crates/client/src/console.rs) handles quotes and byte escapes. See the [client guide](../crates/client/README.md) for examples and error handling.
 
@@ -67,7 +67,7 @@ The PDF leaves the transport and encoding open:
 | [Writer](../crates/kv-store/src/writer.rs) | Consumes the queue, checks quotas, appends and syncs records, then updates the map and completes requests. |
 | [Directory](../crates/kv-store/src/disk.rs) | Holds the OS file lock and handles file creation, replay, and incomplete-tail repair. |
 
-Each tenant has a `HashMap<Key, Arc<Value>>` behind an `RwLock`: several readers can hold the lock, or one writer can. `Arc` is a shared ownership handle. It lets a reply keep a value alive after releasing the map lock and stream its bytes straight to the socket with vectored I/O, with no copy under or outside the lock.
+The configured tenant has a `HashMap<Key, Arc<Value>>` behind an `RwLock`: several readers can hold the lock, or one writer can. `Arc` is a shared ownership handle. It lets a reply keep a value alive after releasing the map lock and stream its bytes straight to the socket with vectored I/O, with no copy under or outside the lock.
 
 [`Key` and `Value`](../crates/kv-store/src/lib.rs) hold read-only boxed byte slices. Their constructors enforce fixed size bounds. A [`Reservation`](../crates/kv-store/src/budget.rs) charges temporary bytes to a shared budget and releases that charge when dropped. A [`ReadLease`](../crates/kv-store/src/engine.rs) holds a value and its response charge until sending finishes.
 
@@ -156,7 +156,7 @@ Before serving, [`Directory::recover`](../crates/kv-store/src/disk.rs):
 
 New stores require an empty directory. Creation syncs the empty file and its directory; creating the directory also syncs its parent. A pre-existing `LOCK` without an AOF is an error, not permission to start an empty database. Interrupted initialization may need manual inspection. Unrelated files are neither replayed nor deleted.
 
-Recovery retains all valid records even when current limits are lower. It builds every tenant's map but serves only the configured tenant. Over-quota data stays readable, subject to request and response limits; writes that increase the excess are refused.
+Recovery retains all valid records even when current limits are lower. It builds the configured tenant's map and counts other tenants' live bytes toward the node quota without holding their values in memory after startup. Over-quota data stays readable, subject to request and response limits; writes that increase the excess are refused.
 
 **Implementation:** [record encoding and checks](../crates/kv-store/src/format.rs), [replay into maps](../crates/kv-store/src/writer.rs), [byte layout](storage-format.md).
 
