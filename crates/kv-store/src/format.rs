@@ -39,12 +39,17 @@ const fn crc_table() -> [u32; 256] {
 }
 const CRC_TABLE: [u32; 256] = crc_table();
 
+fn crc_update(mut state: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        state = CRC_TABLE[usize::from((state as u8) ^ byte)] ^ (state >> 8);
+    }
+    state
+}
+
 fn crc(parts: &[&[u8]]) -> u32 {
     let mut state = !0u32;
     for part in parts {
-        for &byte in *part {
-            state = CRC_TABLE[usize::from((state as u8) ^ byte)] ^ (state >> 8);
-        }
+        state = crc_update(state, part);
     }
     !state
 }
@@ -78,25 +83,23 @@ pub(crate) fn write_record(
 ) -> io::Result<()> {
     let key = key.as_bytes();
     let value = value.as_bytes();
-    let tenant = tenant.0.to_le_bytes();
-    let key_len = u32::try_from(key.len())
-        .map_err(io::Error::other)?
-        .to_le_bytes();
-    let value_len = u32::try_from(value.len())
-        .map_err(io::Error::other)?
-        .to_le_bytes();
+    let key_len = u32::try_from(key.len()).map_err(io::Error::other)?;
+    let value_len = u32::try_from(value.len()).map_err(io::Error::other)?;
     let mut header = [0; RECORD_HEADER];
-    let mut cursor = header.as_mut_slice();
-    for field in [tenant.as_slice(), &key_len, &value_len] {
-        cursor.write_all(field)?;
-    }
-    let checksum = crc(&[&header[..LENGTH_HEADER]]).to_le_bytes();
-    header[LENGTH_HEADER..].copy_from_slice(&checksum);
-    let header = header.as_slice();
-    for part in [header, key, value] {
-        out.write_all(part)?;
-    }
-    out.write_all(&crc(&[header, key, value]).to_le_bytes())?;
+    header[0..8].copy_from_slice(&tenant.0.to_le_bytes());
+    header[8..12].copy_from_slice(&key_len.to_le_bytes());
+    header[12..16].copy_from_slice(&value_len.to_le_bytes());
+    let header_state = crc_update(!0, &header[..LENGTH_HEADER]);
+    let header_crc = (!header_state).to_le_bytes();
+    header[LENGTH_HEADER..].copy_from_slice(&header_crc);
+    let record_crc = !crc_update(
+        crc_update(crc_update(header_state, &header_crc), key),
+        value,
+    );
+    out.write_all(&header)?;
+    out.write_all(key)?;
+    out.write_all(value)?;
+    out.write_all(&record_crc.to_le_bytes())?;
     Ok(())
 }
 

@@ -56,7 +56,7 @@ A `Reservation` returns its bytes to the budget when dropped. Queued SETs keep a
 
 Tenant and node quotas track current key and value bytes. The writer checks each change in order, including earlier accepted changes in the batch. An overwrite replaces the old value's charge. Hash tables, thread stacks, and the allocator use additional memory.
 
-The writer makes shared values and reserves map space for new keys before appending. It writes the batch, flushes the buffer, syncs the file, and updates the map before reporting success. The map already has room for the new entries. If the writer finds a poisoned map lock, the server stops.
+The writer makes shared values and reserves map space for new keys before appending. It encodes the batch into a reusable buffer, writes it to the log, syncs the file, and moves the entries into the map before reporting success. The map already has room for the new entries. If the writer finds a poisoned map lock, the server stops.
 
 Batching takes one job and drains already-waiting jobs up to the encoded-byte cap. It adds no timer delay. A job that does not fit stays reserved for the next batch. Defaults and valid overrides are defined in [Config](../crates/kv-store/src/config.rs); [storage limits](storage-format.md#serving-limits-and-disk-space) list their values.
 

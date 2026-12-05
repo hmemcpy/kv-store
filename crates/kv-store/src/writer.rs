@@ -7,7 +7,7 @@ use crate::{
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{self, Write},
     sync::{
         Arc,
         atomic::{
@@ -17,6 +17,8 @@ use std::{
         mpsc::Receiver,
     },
 };
+
+const APPEND_BUFFER_RETAIN_BYTES: usize = 64 * 1024;
 
 pub(crate) type ReplyTo = Box<dyn FnOnce(Result<(), WriteError>) + Send>;
 
@@ -85,6 +87,9 @@ pub(crate) struct Writer {
     tenant_logical: usize,
     node_logical: usize,
     log: File,
+    append_buf: Vec<u8>,
+    writes: Vec<WriteJob>,
+    replies: Vec<ReplyTo>,
 }
 
 impl Writer {
@@ -141,6 +146,9 @@ impl Writer {
             tenant_logical,
             node_logical,
             log,
+            append_buf: Vec::new(),
+            writes: Vec::new(),
+            replies: Vec::new(),
         })
     }
 
@@ -163,15 +171,9 @@ impl Writer {
         }
     }
 
-    fn receipt(&self, tx: ReplyTo, result: Result<(), WriteError>) {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx(result))).is_err() {
-            eprintln!("SET completion callback panicked");
-        }
-    }
-
-    fn reject_set(&self, job: QueuedSet, reason: Rejection) {
+    fn reject_set(job: QueuedSet, reason: Rejection) {
         let QueuedSet { result, .. } = job;
-        self.receipt(result, Err(reason.into()));
+        receipt(result, Err(reason.into()));
     }
 
     fn fail_closed(&self, phase: &str, error: &io::Error) {
@@ -188,7 +190,7 @@ impl Writer {
         debug_assert!(batch.bytes <= self.config.batch);
         if self.disabled.load(Acquire) {
             for job in batch.into_sets() {
-                self.reject_set(job, Rejection::WritesUnavailable);
+                Self::reject_set(job, Rejection::WritesUnavailable);
             }
             return;
         }
@@ -196,15 +198,15 @@ impl Writer {
             Ok(plan) => plan,
             Err(()) => {
                 for job in batch.into_sets() {
-                    self.reject_set(job, Rejection::WritesUnavailable);
+                    Self::reject_set(job, Rejection::WritesUnavailable);
                 }
                 return;
             }
         };
-        let mut writes = Vec::new();
+        self.writes.clear();
         for (job, decision) in batch.into_sets().zip(plan.decisions) {
             if let Err(reason) = decision {
-                self.reject_set(job, reason);
+                Self::reject_set(job, reason);
             } else {
                 let QueuedSet {
                     key,
@@ -212,7 +214,7 @@ impl Writer {
                     reservation,
                     result,
                 } = job;
-                writes.push(WriteJob {
+                self.writes.push(WriteJob {
                     key,
                     value: Arc::new(value),
                     reservation,
@@ -220,40 +222,54 @@ impl Writer {
                 });
             }
         }
-        if writes.is_empty() {
+        if self.writes.is_empty() {
             return;
         }
-        let mut replies = Vec::with_capacity(writes.len());
-        let release = |WriteJob {
-                           key,
-                           value,
-                           reservation,
-                           on_complete,
-                       }| {
-            drop((key, value, reservation));
-            on_complete
-        };
-        let tenant_id = self.tenant.id;
-        let result = self.append(tenant_id, &writes).and_then(|()| {
+        self.replies.clear();
+        self.replies.reserve(self.writes.len());
+        let result = self.append().and_then(|()| {
             self.sync_log().map_err(|()| WriteError::OutcomeUnknown)?;
-            if !self.publish(&mut writes) {
+            if !self.publish() {
                 return Err(WriteError::OutcomeUnknown);
             }
             self.tenant_logical = plan.tenant_logical;
             self.node_logical = plan.node_logical;
-            replies.extend(writes.drain(..).map(release));
             Ok(())
         });
-        replies.extend(writes.into_iter().map(release));
-        for tx in replies {
-            self.receipt(tx, result);
+        for WriteJob {
+            key,
+            value,
+            reservation,
+            on_complete,
+        } in self.writes.drain(..)
+        {
+            drop((key, value, reservation));
+            self.replies.push(on_complete);
+        }
+        for tx in self.replies.drain(..) {
+            receipt(tx, result);
         }
     }
 
     fn plan(&self, batch: &Batch) -> Result<Plan, ()> {
+        let mut plan = self.evaluate_batch(batch, true)?;
+        if plan.new_keys != 0
+            && let Err(reason) = self.tenant.reserve(plan.new_keys)
+        {
+            if reason == Rejection::WritesUnavailable {
+                self.integrity_failure("reserving map capacity");
+                return Err(());
+            }
+            // Keep existing-key overwrites that need no new map slots.
+            plan = self.evaluate_batch(batch, false)?;
+        }
+        Ok(plan)
+    }
+
+    fn evaluate_batch(&self, batch: &Batch, allow_new_keys: bool) -> Result<Plan, ()> {
         let mut tenant_logical = self.tenant_logical;
         let mut node_logical = self.node_logical;
-        let mut prior = HashMap::<&[u8], usize>::new();
+        let mut prior = (!batch.rest.is_empty()).then(HashMap::<&[u8], usize>::new);
         let mut new_keys = 0;
         let decisions = self.tenant.look(|index| {
             batch
@@ -261,10 +277,13 @@ impl Writer {
                 .map(|job| {
                     let key = job.key.as_bytes();
                     let val = job.value.as_bytes().len();
-                    let old = match prior.get(key) {
+                    let old = match prior.as_ref().and_then(|map| map.get(key)) {
                         Some(&size) => Some(size),
                         None => index.get(key).map(|value| value.as_bytes().len()),
                     };
+                    if old.is_none() && !allow_new_keys {
+                        return Err(Rejection::QuotaExceeded);
+                    }
                     let new_delta = val + if old.is_some() { 0 } else { key.len() };
                     let old_bytes = old.unwrap_or(0);
                     let tenant_next = quota(
@@ -278,7 +297,9 @@ impl Writer {
                     if old.is_none() {
                         new_keys += 1;
                     }
-                    prior.insert(key, val);
+                    if let Some(map) = prior.as_mut() {
+                        map.insert(key, val);
+                    }
                     tenant_logical = tenant_next;
                     node_logical = node_next;
                     Ok(())
@@ -289,39 +310,35 @@ impl Writer {
             self.integrity_failure("planning publication");
             return Err(());
         };
-        if new_keys != 0 {
-            let reserved = self.tenant.reserve(new_keys);
-            if let Err(reason) = reserved {
-                if reason == Rejection::WritesUnavailable {
-                    self.integrity_failure("reserving map capacity");
-                    return Err(());
-                }
-                return Ok(Plan {
-                    decisions: batch
-                        .iter()
-                        .map(|_| Err(Rejection::QuotaExceeded))
-                        .collect(),
-                    tenant_logical,
-                    node_logical,
-                });
-            }
-        }
         Ok(Plan {
             decisions,
+            new_keys,
             tenant_logical,
             node_logical,
         })
     }
 
-    fn append(&mut self, tenant: TenantId, writes: &[WriteJob]) -> Result<(), WriteError> {
-        const APPEND_BUFFER_BYTES: usize = 64 * 1024;
-        let append = {
-            let mut out = BufWriter::with_capacity(APPEND_BUFFER_BYTES, &mut self.log);
-            let result = write_records(&mut out, tenant, writes).and_then(|()| out.flush());
-            // BufWriter::drop would retry buffered writes after a failed flush.
-            let _ = out.into_parts();
-            result
-        };
+    fn append(&mut self) -> Result<(), WriteError> {
+        let tenant = self.tenant.id;
+        let encoded_bytes: usize = self
+            .writes
+            .iter()
+            .map(|write| format::record_len(&write.key, &write.value))
+            .sum();
+        self.append_buf.clear();
+        if self.append_buf.try_reserve(encoded_bytes).is_err() {
+            return Err(WriteError::Rejected(Rejection::Busy));
+        }
+        let append = (|| -> io::Result<()> {
+            for write in &self.writes {
+                format::write_record(&mut self.append_buf, tenant, &write.key, &write.value)?;
+            }
+            self.log.write_all(&self.append_buf)
+        })();
+        if self.append_buf.capacity() > APPEND_BUFFER_RETAIN_BYTES {
+            self.append_buf.clear();
+            self.append_buf.shrink_to(APPEND_BUFFER_RETAIN_BYTES);
+        }
         append.map_err(|e| {
             self.fail_closed("append", &e);
             WriteError::OutcomeUnknown
@@ -336,13 +353,20 @@ impl Writer {
         Ok(())
     }
 
-    fn publish(&self, writes: &mut [WriteJob]) -> bool {
+    fn publish(&mut self) -> bool {
+        let writes = &mut self.writes;
+        let replies = &mut self.replies;
         let result = self.tenant.write(|index| {
-            for write in writes {
-                index.insert(
-                    std::mem::replace(&mut write.key, Key(Box::default())),
-                    write.value.clone(),
-                );
+            for WriteJob {
+                key,
+                value,
+                reservation,
+                on_complete,
+            } in writes.drain(..)
+            {
+                index.insert(key, value);
+                drop(reservation);
+                replies.push(on_complete);
             }
         });
         if result.is_err() {
@@ -355,8 +379,15 @@ impl Writer {
 
 struct Plan {
     decisions: Vec<Result<(), Rejection>>,
+    new_keys: usize,
     tenant_logical: usize,
     node_logical: usize,
+}
+
+fn receipt(tx: ReplyTo, result: Result<(), WriteError>) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx(result))).is_err() {
+        eprintln!("SET completion callback panicked");
+    }
 }
 
 fn quota(current: usize, remove: usize, add: usize, limit: usize) -> Result<usize, Rejection> {
@@ -367,11 +398,4 @@ fn quota(current: usize, remove: usize, add: usize, limit: usize) -> Result<usiz
         return Err(Rejection::QuotaExceeded);
     }
     Ok(after)
-}
-
-fn write_records(out: &mut impl Write, tenant: TenantId, writes: &[WriteJob]) -> io::Result<()> {
-    for write in writes {
-        format::write_record(out, tenant, &write.key, &write.value)?;
-    }
-    Ok(())
 }

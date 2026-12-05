@@ -89,7 +89,7 @@ For `SET greeting "hello"`:
 
 1. **Read and queue.** The decoder checks lengths and reserves memory before reading the body. `Store::try_set` submits the request if the queue has room. At this point the write is still pending.
 2. **Prepare.** The writer takes one request and gathers requests already waiting, up to the batch limit. It checks quotas in order and reserves map capacity before disk I/O.
-3. **Append and sync.** The writer encodes records into `append.aof`, flushes its buffer, and calls `File::sync_data()`. A batch shares one sync.
+3. **Append and sync.** The writer encodes the batch into a reusable append buffer, writes it to `append.aof`, and calls `File::sync_data()`. A batch shares one write buffer and one sync.
 4. **Publish.** After sync succeeds, the writer updates the map under a short write lock. No map lock is held during disk I/O.
 5. **Reply.** The writer releases temporary charges and calls each completion callback. The connection sends OK before reading its next command.
 
