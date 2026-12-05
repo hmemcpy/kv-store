@@ -136,24 +136,41 @@ fn decimal_len(mut n: usize) -> usize {
     digits
 }
 
-fn push_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(b'$');
-    push_decimal(out, bytes.len());
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(bytes);
-    out.extend_from_slice(b"\r\n");
+#[derive(Debug, Clone, Copy)]
+pub struct BulkHeader {
+    buf: [u8; 24],
+    len: usize,
 }
 
-fn push_decimal(out: &mut Vec<u8>, mut n: usize) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
+impl BulkHeader {
+    pub fn new(payload_len: usize) -> Self {
+        let mut buf = [0u8; 24];
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        let mut n = payload_len;
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
         }
+        let digits = &digits[i..];
+        buf[0] = b'$';
+        buf[1..1 + digits.len()].copy_from_slice(digits);
+        let end = 1 + digits.len();
+        buf[end..end + 2].copy_from_slice(b"\r\n");
+        Self { buf, len: end + 2 }
     }
-    out.extend_from_slice(&buf[i..]);
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+fn push_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(BulkHeader::new(bytes.len()).as_bytes());
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(b"\r\n");
 }

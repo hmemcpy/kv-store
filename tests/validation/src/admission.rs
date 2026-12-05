@@ -240,7 +240,7 @@ pub fn inflight_limit(binary: &Path) -> Result<()> {
     let seed = f.start(&[])?;
     equal(
         "seed reply above lowered budget",
-        seed.connect()?.set(b"large", &[b'x'; 29])?,
+        seed.connect()?.set(b"large", &[b'x'; 65])?,
         Reply::Ok,
     )?;
     seed.shutdown()?;
@@ -266,7 +266,11 @@ pub fn inflight_limit(binary: &Path) -> Result<()> {
         "BUSY",
     )?;
     closed(&mut copy_limit)?;
-    error("reply copy also charged", first.get(b"large")?, "BUSY")?;
+    error(
+        "reply value exceeds lowered budget",
+        first.get(b"large")?,
+        "BUSY",
+    )?;
     for _ in 0..2 {
         equal("reply budget released", first.get(b"a")?, bulk(&[b'x'; 18]))?;
     }

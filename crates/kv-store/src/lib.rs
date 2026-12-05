@@ -20,7 +20,7 @@ pub use config::{Config, WireLimits};
 pub use engine::{Engine, ReadLease, Store};
 pub use server::run;
 use std::{fmt, sync::Arc};
-pub use wire::{DecodeError, Decoder, Reply};
+pub use wire::{DecodeError, Decoder, Reply, ReplyWire};
 
 pub(crate) const MAX_KEY: usize = 1024 * 1024;
 pub(crate) const MAX_VALUE: usize = kv_protocol::MAX_VALUE_BYTES;
@@ -62,6 +62,16 @@ impl Rejection {
             Self::WritesUnavailable => "WRITES_UNAVAILABLE",
         }
     }
+
+    fn reply_bytes(self) -> &'static [u8] {
+        match self {
+            Self::InvalidRequest => b"-ERR INVALID_REQUEST\r\n",
+            Self::TooLarge => b"-ERR TOO_LARGE\r\n",
+            Self::QuotaExceeded => b"-ERR QUOTA_EXCEEDED\r\n",
+            Self::Busy => b"-ERR BUSY\r\n",
+            Self::WritesUnavailable => b"-ERR WRITES_UNAVAILABLE\r\n",
+        }
+    }
 }
 
 impl WriteError {
@@ -69,6 +79,13 @@ impl WriteError {
         match self {
             Self::Rejected(reason) => reason.code(),
             Self::OutcomeUnknown => "OUTCOME_UNKNOWN",
+        }
+    }
+
+    pub(crate) fn reply_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Rejected(reason) => reason.reply_bytes(),
+            Self::OutcomeUnknown => b"-ERR OUTCOME_UNKNOWN\r\n",
         }
     }
 }

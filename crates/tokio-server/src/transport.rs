@@ -1,6 +1,6 @@
-use kv_store::{Command, Config, Engine, Reply, Store, WriteError};
+use kv_store::{Command, Config, Engine, Reply, ReplyWire, Store, WriteError};
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, BufRead, IoSlice, Write},
     thread,
     time::Duration,
 };
@@ -205,7 +205,25 @@ fn deadline_after(start: Instant, limit: Duration) -> io::Result<Instant> {
         .ok_or_else(|| io::Error::other("deadline overflow"))
 }
 
-async fn send(socket: &mut TcpStream, mut reply: Reply) -> io::Result<()> {
-    let frame = reply.encode()?;
-    socket.write_all(&frame).await
+async fn send(socket: &mut TcpStream, reply: Reply) -> io::Result<()> {
+    match reply.wire() {
+        ReplyWire::Static(bytes) => socket.write_all(bytes).await,
+        ReplyWire::Bulk { header, body } => {
+            let mut slices = [
+                IoSlice::new(header.as_bytes()),
+                IoSlice::new(body),
+                IoSlice::new(b"\r\n"),
+            ];
+            let mut remaining = &mut slices[..];
+            while !remaining.is_empty() {
+                match socket.write_vectored(remaining).await {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+    }
 }

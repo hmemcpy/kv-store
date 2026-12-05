@@ -41,16 +41,12 @@ struct Core {
 /// Holds the response's byte charge and an immutable value, without a map lock.
 pub struct ReadLease {
     value: SharedValue,
-    reservation: Reservation,
+    _reservation: Reservation,
 }
 
 impl ReadLease {
     pub fn as_bytes(&self) -> &[u8] {
         self.value.as_bytes()
-    }
-
-    pub(crate) fn reserve_output(&mut self, bytes: usize) -> Result<(), Rejection> {
-        self.reservation.add(bytes)
     }
 }
 
@@ -134,10 +130,10 @@ impl Store {
             return Err(Rejection::WritesUnavailable);
         }
         let mut reservation = self.reserve();
-        Ok(self
-            .1
-            .get(key, &mut reservation)?
-            .map(|value| ReadLease { value, reservation }))
+        Ok(self.1.get(key, &mut reservation)?.map(|value| ReadLease {
+            value,
+            _reservation: reservation,
+        }))
     }
 
     /// Attempts admission without waiting for queue space. On `Ok(())`, the

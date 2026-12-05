@@ -1,6 +1,6 @@
 use crate::{Command, Config, Engine, Reply, Store, WriteError};
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, IoSlice, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::mpsc,
     thread::{self, JoinHandle},
@@ -192,17 +192,12 @@ fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result
         };
         let socket = wire.get_mut();
         socket.reset(timeout)?;
-        send(socket, reply)?;
+        reply.write_to(socket)?;
         if close {
             break;
         }
     }
     Ok(())
-}
-
-fn send(out: &mut impl Write, mut reply: Reply) -> io::Result<()> {
-    let frame = reply.encode()?;
-    out.write_all(&frame)
 }
 
 struct Socket {
@@ -236,6 +231,10 @@ impl Write for Socket {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.socket.set_write_timeout(Some(self.time_left()?))?;
         self.socket.write(bytes)
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(self.time_left()?))?;
+        self.socket.write_vectored(bufs)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.socket.flush()

@@ -39,12 +39,12 @@ The default bind address is `127.0.0.1:0` and the default tenant is 1. Run with 
 | Connections and queued SETs | 128 each |
 | Key, value, and entire request | 1 KiB, 1 MiB, and 1 MiB + 2 KiB |
 | Header and argument count | Fixed at 64 bytes including marker and CRLF; 8 arguments |
-| In-flight bytes | 64 MiB, including request frames, decoded payload copies, retained read values, and encoded replies |
+| In-flight bytes | 64 MiB, including request frames, decoded payload copies, and retained read values |
 | Tenant and node logical quotas | 512 MiB each, charged for keys and current values |
 | Batch cap | 4 MiB |
 | Socket I/O timeout | 5 seconds |
 
-The request limit counts the whole RESP message. The server keeps a copy of the request while it copies out the key and value. It also keeps a read value while it builds its reply. Budget about twice the largest payload plus framing. Sending a 64 MiB value needs more than 128 MiB of in-flight budget. Headers and argument counts are constants in the [shared codec](../crates/protocol/src/lib.rs); other limits use server options.
+The request limit counts the whole RESP message. The server keeps a copy of the request while it copies out the key and value, so budget about twice the largest SET payload plus framing (sending a 64 MiB value needs more than 128 MiB of in-flight budget). GET replies stream the shared value directly with vectored writes, so a read charges only the value's own size. Headers and argument counts are constants in the [shared codec](../crates/protocol/src/lib.rs); other limits use server options.
 
 Every successful SET grows the log, even when it replaces a larger value with a smaller one. The server sets no size cap on the log. If appending or syncing fails, affected writes have an unknown outcome and later writes are refused. GET still reads the last published values. Restarting keeps the old records. Compaction and rollover are [deliberately omitted extensions](architecture.md#7-compaction).
 

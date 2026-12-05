@@ -36,7 +36,7 @@ Use [the original trace][trace] and [`Writer::process`][writer-order]. The separ
 
 ## 8–10 minutes · Follow a GET
 
-> A reader takes the map's read lock, finds the value, and keeps a shared reference to it. It lets go of the lock before building the reply. That still copies bytes into the reply buffer, but a slow client can hold on to the old value without holding the lock.
+> A reader takes the map's read lock, finds the value, and keeps a shared reference to it. It lets go of the lock and writes the RESP header, the shared bytes, and the trailing CRLF straight to the socket with vectored I/O, so there's no reply buffer copy and a slow client can hold on to an old value without holding the lock.
 >
 > The lookup took about a quarter of a microsecond in cache. At low load the whole round trip took about 37 microseconds. That gap is why I looked at the socket path before replacing the hash table.
 

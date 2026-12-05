@@ -1,5 +1,6 @@
 use crate::{Command, Key, ReadLease, Rejection, Reservation, Value, WireLimits, WriteError};
-use kv_protocol::{FrameError, FrameReader, Request, Response};
+use kv_protocol::{BulkHeader, FrameError, FrameReader, Request};
+use std::io::{self, IoSlice, Write};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeError {
@@ -119,22 +120,47 @@ pub enum Reply {
     Error(WriteError),
 }
 
+pub enum ReplyWire<'a> {
+    Static(&'static [u8]),
+    Bulk { header: BulkHeader, body: &'a [u8] },
+}
+
 impl Reply {
-    pub fn encode(&mut self) -> std::io::Result<Vec<u8>> {
-        if let Self::Value(Some(value)) = self {
-            let len = Response::Value(Some(value.as_bytes())).encoded_len()?;
-            if let Err(reason) = value.reserve_output(len) {
-                return Response::Error(&format!("ERR {}", reason.code())).encode();
+    pub fn wire(&self) -> ReplyWire<'_> {
+        match self {
+            Self::Ok => ReplyWire::Static(b"+OK\r\n"),
+            Self::Value(None) => ReplyWire::Static(b"$-1\r\n"),
+            Self::Value(Some(lease)) => {
+                let body = lease.as_bytes();
+                ReplyWire::Bulk {
+                    header: BulkHeader::new(body.len()),
+                    body,
+                }
+            }
+            Self::Error(error) => ReplyWire::Static(error.reply_bytes()),
+        }
+    }
+
+    pub fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+        match self.wire() {
+            ReplyWire::Static(bytes) => out.write_all(bytes),
+            ReplyWire::Bulk { header, body } => {
+                let mut slices = [
+                    IoSlice::new(header.as_bytes()),
+                    IoSlice::new(body),
+                    IoSlice::new(b"\r\n"),
+                ];
+                let mut remaining = &mut slices[..];
+                while !remaining.is_empty() {
+                    match out.write_vectored(remaining) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
             }
         }
-        let response = match self {
-            Self::Ok => Response::Ok,
-            Self::Value(Some(value)) => Response::Value(Some(value.as_bytes())),
-            Self::Value(None) => Response::Value(None),
-            Self::Error(error) => {
-                return Response::Error(&format!("ERR {}", error.code())).encode();
-            }
-        };
-        response.encode()
     }
 }

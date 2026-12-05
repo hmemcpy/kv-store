@@ -51,7 +51,7 @@ The PDF leaves the transport and encoding open:
 
 **How are incoming frames validated?** The [frame reader](../crates/protocol/src/framing.rs) scans slices straight out of the connection's `BufReader`, consumes only up to the end of the current frame so pipelined commands stay intact, checks lengths and CRLF endings, limits headers to 64 bytes and arrays to eight arguments, rejects nested arrays, and reserves memory before reading a payload. Once a frame is complete, `decode_request` matches the command name and argument count by borrowing slices from the frame. An unknown command or the wrong argument count gets INVALID_REQUEST. Both servers and the client use this buffered slice feed, avoiding per-header-byte read loops and repeated timeout updates.
 
-**What does buffering cost?** For a request, the server holds the frame while copying accepted keys and values out of it. For a reply, it holds the value while building the reply after releasing the map lock. Both count toward the temporary byte budget, so a large operation can need about twice its payload size plus framing. Small status replies and frame metadata add per-connection overhead.
+**What does buffering cost?** For a request, the server holds the frame while copying accepted keys and values out of it, so a large SET can temporarily need about twice its payload size plus framing. For a reply, status and error lines come from static slices and value replies stream the shared `Arc<Value>` directly with vectored I/O, so GET charges only the retained value itself. Small frame metadata adds fixed per-connection overhead.
 
 **Does a tenant ID provide security?** No. It separates stored names, but every connection receives the configured ID. Recovery retains other tenants' data too. Untrusted access would need authentication and a way to bind each connection to its tenant.
 
@@ -67,7 +67,7 @@ The PDF leaves the transport and encoding open:
 | [Writer](../crates/kv-store/src/writer.rs) | Consumes the queue, checks quotas, appends and syncs records, then updates the map and completes requests. |
 | [Directory](../crates/kv-store/src/disk.rs) | Holds the OS file lock and handles file creation, replay, and incomplete-tail repair. |
 
-Each tenant has a `HashMap<Key, Arc<Value>>` behind an `RwLock`: several readers can hold the lock, or one writer can. `Arc` is a shared ownership handle. It lets a reply keep a value alive after releasing the map lock, without copying under that lock. Encoding copies it later.
+Each tenant has a `HashMap<Key, Arc<Value>>` behind an `RwLock`: several readers can hold the lock, or one writer can. `Arc` is a shared ownership handle. It lets a reply keep a value alive after releasing the map lock and stream its bytes straight to the socket with vectored I/O, with no copy under or outside the lock.
 
 [`Key` and `Value`](../crates/kv-store/src/lib.rs) hold read-only boxed byte slices. Their constructors enforce fixed size bounds. A [`Reservation`](../crates/kv-store/src/budget.rs) charges temporary bytes to a shared budget and releases that charge when dropped. A [`ReadLease`](../crates/kv-store/src/engine.rs) holds a value and its response charge until sending finishes.
 
@@ -117,7 +117,7 @@ For `SET greeting "hello"`:
 
 [`Store::get`](../crates/kv-store/src/engine.rs) takes a short read lock, finds the value, reserves response bytes, and clones its shared handle. It releases the lock before socket output. GET does not access disk or join the writer queue.
 
-During a SET's sync, GET can return the previous committed value. A slow client can keep those old bytes alive after an overwrite. Its `ReadLease` keeps both the value and encoded reply charged to the temporary byte budget until sending ends. If the reply buffer does not fit, GET returns BUSY.
+During a SET's sync, GET can return the previous committed value. A slow client can keep those old bytes alive after an overwrite. Its `ReadLease` keeps the value charged to the temporary byte budget until sending ends, and vectored writes send the bulk header, value bytes, and CRLF trailer without copying the payload. If the value does not fit in the remaining budget, GET returns BUSY.
 
 ### Alternatives considered: reads
 
@@ -125,7 +125,7 @@ During a SET's sync, GET can return the previous committed value. A slow client 
 
 **Where does a GET's time go?** In a low-load run, the server spent 3.7 microseconds in its code and 16.7 in the kernel per GET. The round trip took 37 microseconds and the map lookup itself took 0.25. The blocking server made four kernel calls per ordinary GET: two timeout settings, a read, and a write. Pipelining brought that to about two calls per GET. The high-load runs reached 0.83 to 1.0 million GETs per second at 5 to 6.5 microseconds of server CPU per GET on the four-core VM. Grouping reply writes and setting timeouts less often are ideas from the measurements. Neither was tested. [GET cost][throughput-study].
 
-**Why share values instead of copying under the lock?** Copying 1 MiB under the read lock increased measured lock hold time from 0.39 to 143 microseconds per GET. Sharing avoids copying under the lock, at the cost of reference counting and retaining old values. The reply encoder still copies after releasing the lock. The tests did not establish where tiny copies become cheaper. [Value-sharing trials][core-study].
+**Why share values instead of copying under the lock?** Copying 1 MiB under the read lock increased measured lock hold time from 0.39 to 143 microseconds per GET. Sharing avoids copying under the lock, and sending the shared slice with vectored I/O avoids copying it into a reply buffer afterward, at the cost of reference counting and retaining old values while slow readers drain. The tests did not establish where tiny copies become cheaper. [Value-sharing trials][core-study].
 
 ## 5. Failure results
 
