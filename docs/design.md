@@ -1,6 +1,6 @@
 # Correctness requirements
 
-The [architecture overview](architecture.md) explains the design and alternatives. This document states the rules the implementation preserves. The [validation guide](validation.md) separates tested behavior from remaining gaps.
+These are the rules the server promises to follow. See [why it works this way](architecture.md) and [what the tests cover](validation.md).
 
 ## Scope and assumptions
 
@@ -26,9 +26,9 @@ Batching shares one sync among writes but does not make them a transaction. Writ
 
 ## Ownership and completion
 
-`Engine` owns recovery and the writer's lifetime. `Store` handles share the queue, limits, and configured tenant. Only the writer appends records or changes tenant values during normal operation.
+`Engine` recovers the store, starts the writer, and stops it at shutdown. Connections get a `Store` handle for the configured tenant. The handles share the queue and limits. While the server runs, only the writer appends records and changes values.
 
-Each queued `Job` owns its key, value, tenant handle, byte reservation, and completion callback. `Store::try_set` returns an admission decision; it does not wait for queue space or durability. On successful admission, the writer calls the callback once with the final result. The callback must not block the writer. Rejected admission does not call it.
+A queued `Job` owns its key, value, tenant handle, memory reservation, and callback. `Store::try_set` returns immediately with either acceptance or rejection. For an accepted job the writer calls the callback once with the result. The callback must return without blocking the writer. Rejected jobs never invoke it.
 
 The TCP adapters use a channel inside that callback to deliver the result to their connection worker. Dropping the receiver or disconnecting does not cancel the SET.
 
@@ -50,13 +50,13 @@ All crates forbid unsafe code. Workspace lints deny production `unwrap()` and `e
 
 ## Memory limits and batching
 
-The reader checks lengths and reserves frame-buffer growth before allocating and reading payloads. It rejects nested arrays and caps headers and argument counts before Serde deserialization. Decoded fields borrow bytes from the frame. The server then checks field limits and reserves owned key/value copies before constructing domain types. The frame charge ends when the decoder drops; queued SETs keep the payload charge. The queue bounds waiting SET count; the shared in-flight budget bounds charged request and response bytes.
+Before reading a payload, the reader checks the lengths and reserves space for the buffer. It caps header length and argument count and rejects nested arrays before passing the frame to Serde. Serde borrows bytes from the frame. The server checks the field limits, reserves space, and copies the key and value. The buffer's reservation is released with the decoder. A queued SET keeps its own reservation. The queue limits how many SETs can wait, and the in-flight budget limits the temporary bytes the server counts.
 
-A `Reservation` releases its charge on drop. Queued SETs retain it through completion. GET returns an `Option<ReadLease>`; a present lease charges the retained value and, before encoding, its reply buffer. Both remain charged until sending ends. If the buffer does not fit, GET returns BUSY. Small status replies and bounded frame metadata are per-connection overhead. A slow reader can retain an old value without holding the map lock.
+A `Reservation` returns its bytes to the budget when dropped. Queued SETs keep a reservation through completion. A GET that finds a value returns a `ReadLease`. It holds the value and its reservation, then adds a reservation for the reply buffer before encoding. Both count until sending ends. If the reply buffer does not fit, GET returns BUSY. Small status replies and frame metadata add a fixed amount of overhead per connection. A slow reader can keep old bytes alive after an overwrite without holding the map lock.
 
-Tenant and node quotas count current key/value bytes separately from temporary reservations. The writer checks quota changes in order, including earlier accepted writes in the same batch. Overwrites replace the old value's charge. These counters do not cap total process memory: hash tables, thread stacks, and allocator overhead need headroom.
+Tenant and node quotas track current key and value bytes. The writer checks each change in order, including earlier accepted changes in the batch. An overwrite replaces the old value's charge. Hash tables, thread stacks, and the allocator use additional memory.
 
-Before append, the writer prepares shared values and reserves map capacity for new keys. It then appends, flushes, syncs, publishes, and completes the requests. Publication does not need to grow the map. A detected map-integrity failure stops serving rather than reporting success.
+The writer makes shared values and reserves map space for new keys before appending. It writes the batch, flushes the buffer, syncs the file, and updates the map before reporting success. The map already has room for the new entries. If the writer finds a poisoned map lock, the server stops.
 
 Batching takes one job and drains already-waiting jobs up to the encoded-byte cap. It adds no timer delay. A job that does not fit stays reserved for the next batch. Defaults and valid overrides are defined in [Config](../crates/kv-store/src/config.rs); [storage limits](storage-format.md#serving-limits-and-disk-space) list their values.
 
@@ -73,9 +73,9 @@ Batching takes one job and drains already-waiting jobs up to the encoded-byte ca
 | WRITES_UNAVAILABLE | This attempt was not appended because writes are disabled or stopping. |
 | OUTCOME_UNKNOWN | The attempted write may survive recovery. |
 
-Append or sync errors disable later writes. Reads can continue from the last published map. A missing reply, timeout, or lost connection leaves the caller uncertain even if the server already finished. The client closes a failed stream so a delayed reply cannot be mistaken for a later request's result.
+Append or sync errors disable later writes. Reads can continue from the last published map. A SET with no complete reply may have finished on the server. The client closes a failed stream so a delayed reply cannot be mistaken for a later request's result.
 
-Retrying SET is another unconditional write and may overwrite another client's newer value. GET cannot prove which attempt committed. The client does not retry automatically.
+Retrying SET is another unconditional write and may overwrite another client's newer value. GET cannot prove which attempt committed. The client never resends a failed command. In a terminal, `kv-cli` tries a fresh connection when the user enters the next GET or SET.
 
 **Implementation:** [writer errors](../crates/kv-store/src/writer.rs), [client errors](../crates/client/src/lib.rs).
 
@@ -87,7 +87,7 @@ Fresh initialization requires an empty directory. A `LOCK` created by this start
 
 Recovery reads only the AOF, checks records, and applies them in order. Later values replace earlier ones for the same tenant/key. Lowering admission limits does not discard stored data. Data above a new quota remains; writes that increase its excess are rejected. Other files are left untouched.
 
-Only an incomplete final record is truncated. A checksum mismatch or impossible length stops startup without changing the log. Recovery syncs the file even when no tail was removed: a process crash can leave complete but unsynced records in the OS cache. A new append is not allowed until recovery sync succeeds.
+Recovery truncates an incomplete last record. A bad checksum or impossible length stops startup and leaves the log untouched. A process crash can leave whole unsynced records in the OS cache, so recovery syncs the file even when it had nothing to trim. The server only starts accepting writes after that sync succeeds. See [what to do when recovery refuses the log](storage-format.md#when-recovery-refuses-the-log).
 
 Tail repair assumes acknowledged bytes survived their sync. Without a saved committed length, arbitrary truncation may look like an interrupted append. Checksums cannot detect deletion or reordering of whole valid records, and checksum collisions are possible. Missing storage is not silently replaced with an empty database. Interrupted initialization can require manual inspection.
 
@@ -99,4 +99,4 @@ There is one layout and no version detection, migration, or filename fallback. T
 
 [`scripts/check.sh`](../scripts/check.sh) runs formatting, compiler and lint checks, Rust tests, and real TCP/subprocess checks for both servers. The [validation guide](validation.md) lists the cases and gaps. Checks run in orbs; GitHub hosts the repository but runs no CI.
 
-An [independent persistence model](persistence-model.md) separates issued bytes from synced bytes and tests deliberately wrong ordering. It is not a filesystem emulator. Process kills retain the OS cache, so restart tests alone do not prove power-loss safety. Historical performance results support design choices, not current throughput guarantees.
+The [persistence model](persistence-model.md) tracks bytes written and bytes synced. It shows what can go wrong when those steps are out of order. A process kill leaves the OS cache intact, so a restart test checks less than a power-loss test. The performance numbers describe the revisions and workloads tested.

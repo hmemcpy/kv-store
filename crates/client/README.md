@@ -1,6 +1,6 @@
 # Client API and console
 
-`kv-client` is a standalone blocking TCP client. `kv-cli` is its line-oriented console, using clap for options and anyhow for error context. Neither depends on the server or validation crates; validation re-exports the client so its scenarios use the same implementation. The library returns `io::Result` and typed replies.
+`kv-client` is a blocking TCP client for GET and SET. The `kv-cli` console and the server tests both use it.
 
 ## Connect and issue commands
 
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The connection address is an IP socket address (`SocketAddr`), including bracketed IPv6. Hostname resolution is left to the caller. Connections close on drop; `disconnect(self)` explicitly shuts down the socket. One connection requires exclusive mutable access. This is a blocking API, not an async client, connection pool or Redis command library.
+Pass a `SocketAddr` to connect, or resolve a hostname first. Use brackets around an IPv6 address when writing it with a port. A connection closes when you drop it or call `disconnect(self)`. Each request needs exclusive mutable access to the connection.
 
 | Operation | Contract |
 | --- | --- |
@@ -39,15 +39,15 @@ The connection address is an IP socket address (`SocketAddr`), including bracket
 | `send(bytes)` / `read_reply()` | Low-level manual pipelining; consume one reply per command in order |
 | `peek(timeout)` | Non-consuming readiness probe used by validation; a probe timeout leaves the stream usable |
 
-Empty keys and values are supported. `Bulk(Some(vec![]))` is distinct from `Bulk(None)`. The shared `kv-protocol` crate derives Serde traits on its request and response enums and provides a custom RESP2 codec for them. Replies have a 64-byte header bound and 64 MiB value bound, matching the server's hard value limit rather than its lower default SET admission limit. `Command::encode()` returns `io::Result<Vec<u8>>`.
+Empty keys and values are allowed. An empty value is `Bulk(Some(vec![]))` and a missing key is `Bulk(None)`. The client and server share the RESP2 codec in `kv-protocol`. Replies allow headers up to 64 bytes and values up to 64 MiB, the biggest value the server can store. `Command::encode()` returns `io::Result<Vec<u8>>`.
 
 ### Failures never trigger automatic retries
 
-`Ok(Reply::Error(message))` means a complete server error reply was received, not that SET succeeded. It includes refusal codes such as `ERR BUSY` and the distinct `ERR OUTCOME_UNKNOWN`. A complete error frame does not itself make the client unusable, although the server may close after certain errors.
+`Ok(Reply::Error(message))` is a complete error reply from the server. `ERR BUSY` means the server refused the request. `ERR OUTCOME_UNKNOWN` means the write may have committed. The connection may still be open after an error reply.
 
-`Err(io::Error)` means a transport, timeout or framing failure. The client closes and marks that connection unusable, including when it had already read part of a reply. Further send/read operations fail with `NotConnected`. This prevents a delayed or buffered response being mistaken for a later command's response. It does **not** prove an unacknowledged SET failed to commit. Reconnect explicitly and decide how the application handles uncertainty; automatic replay can overwrite newer data.
+The API returns `Err(io::Error)` for local failures. If sending or reading fails, the library shuts down that socket. Later sends or reads return `NotConnected`, so a partial or delayed reply cannot be read as the reply to a new command. Open a new connection to continue. If a SET lost its reply, sending it again could overwrite a newer value.
 
-The configured timeout applies separately to connection establishment, each complete send, and each complete reply read. A request can therefore take approximately twice that timeout after connection. Console input has no client-side idle timeout, but the server's existing connection deadline still applies while the user thinks.
+The timeout applies separately to connecting, sending the whole command, and reading the whole reply. A request can take about twice that timeout after connecting. The console waits for input indefinitely. The server can close an idle connection.
 
 The end-to-end demo uses the blocking server. It defaults to a five-second idle/request deadline; for human console sessions, use a longer deadline and bind to the console's address:
 
@@ -65,7 +65,7 @@ Manual pipelining does not change server scheduling or acknowledgement rules. Do
 cargo run -p kv-client --bin kv-cli -- --addr 127.0.0.1:6379 --timeout-ms 5000
 ```
 
-Defaults are `127.0.0.1:6379` and 5,000 milliseconds. Use `--help` or `--version` without starting a server. Options accept both `--addr IP:PORT` and `--addr=IP:PORT` forms; the timeout must be positive. The console connects once and accepts:
+Defaults are `127.0.0.1:6379` and 5,000 milliseconds. Use `--help` or `--version` without starting a server. Options accept both `--addr IP:PORT` and `--addr=IP:PORT` forms; the timeout must be positive. The console connects at startup and accepts the following commands.
 
 - `GET key`
 - `SET key value`
@@ -93,7 +93,7 @@ kv> GET absent
 
 Values print in quotes. Control bytes, non-ASCII bytes, backslashes and double quotes are escaped, so binary values cannot inject terminal controls. Server error text is escaped too. Syntax errors and complete server errors print `(error)` and leave the console running.
 
-When an interactive command loses its reply because of a network or protocol failure, the console reports the failure and returns to a disconnected prompt. The next GET or SET attempts to connect once before sending. If the connection attempt fails, that command is skipped and the prompt stays open. Failed commands are never replayed. Only a SET that fails during a send or reply read warns that the write may have committed.
+If a send or reply read fails in a terminal, the console shows `kv (disconnected)>`. The next GET or SET tries to connect once before sending. If the server is still down, the console says the command was never sent and keeps the prompt open. It never resends a failed command. A SET that fails during send or reply handling warns that the write may have committed.
 
 With redirected input or output, a network or protocol failure ends the session with status 1. A startup connection failure or oversized console input also exits with status 1. Invalid startup options exit with clap's status 2. Normal EOF or QUIT exits with status 0.
 

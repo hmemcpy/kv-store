@@ -18,11 +18,17 @@ All integers are unsigned and little-endian. CRCs are CRC-32C (Castagnoli), refl
 | 20 | key bytes, immediately followed by value bytes |
 | 20 + key length + value length | `u32` CRC of all preceding bytes in this record, including the first CRC |
 
-Each record adds 24 bytes beyond its key and value. Recovery reads from byte zero, with later records replacing earlier values for the same tenant/key. It repairs only a short last header or a short last body/checksum following a verified header. A header checksum mismatch, out-of-format length, or record checksum mismatch fails startup without modifying the log. Repair truncates to the last complete record. Recovery syncs the log before serving even when no truncation was needed, then syncs the directory.
+Each record adds 24 bytes to the key and value. Recovery starts at byte zero and keeps the last value for each tenant and key. It removes a short final header or the incomplete data after a valid header. A bad header checksum, a length outside the format limits, or a bad record checksum stops startup and leaves the log unchanged. Before serving, recovery syncs the log and then the directory, even if it trimmed nothing.
 
 The server only initializes an empty directory. It may create `LOCK` itself before checking the directory, but it does not treat a pre-existing `LOCK` without a log as a fresh store. Initialization creates and syncs the log and its directory before serving. The implementation targets a local filesystem with OS file locking and file/directory sync, tested on Linux. Removing whole records or truncating acknowledged data is outside the crash model and may be undetectable; see [recovery limits](architecture.md#6-recovery).
 
 **Implementation:** [record encoding and checks](../crates/kv-store/src/format.rs), [file creation and recovery](../crates/kv-store/src/disk.rs).
+
+## When recovery refuses the log
+
+A record may have all its bytes and still fail a checksum. Recovery stops because it cannot tell which data was acknowledged. There is no repair command.
+
+Prefer restoring a known-good backup. If a valid prefix is all you can recover, stop any server using the directory and make a copy of the entire directory. On the copy, use the layout above to check records from byte zero and find the end of the last consecutive record whose lengths and both checksums are valid. Stop at the first bad record. Truncate the copy only if the store owner accepts losing everything after that point, which can include writes that received OK. Keep the original. Start the server against the repaired copy. It syncs the log before serving.
 
 ## Serving limits and disk space
 
@@ -38,9 +44,9 @@ The default bind address is `127.0.0.1:0` and the default tenant is 1. Run with 
 | Batch cap | 4 MiB |
 | Socket I/O timeout | 5 seconds |
 
-The request limit includes all RESP framing. A request frame and its decoded copies coexist during admission; a read value and its encoded reply coexist during sending. Allow roughly twice the largest payload plus framing in the in-flight budget. A 64 MiB value needs more than 128 MiB to send. Headers and argument counts are constants in the [shared codec](../crates/protocol/src/lib.rs); other limits use server options.
+The request limit counts the whole RESP message. The server keeps a copy of the request while it copies out the key and value. It also keeps a read value while it builds its reply. Budget about twice the largest payload plus framing. Sending a 64 MiB value needs more than 128 MiB of in-flight budget. Headers and argument counts are constants in the [shared codec](../crates/protocol/src/lib.rs); other limits use server options.
 
-Every successful SET consumes log space, including same-size or shrinking overwrites. There is no application limit on log size. Filesystem capacity and file-size limits can cause append or sync failure, which reports an uncertain outcome and disables later writes. GET remains available from the published map; restarting does not reclaim obsolete records. Compaction and rollover are [deliberately omitted extensions](architecture.md#7-compaction).
+Every successful SET grows the log, even when it replaces a larger value with a smaller one. The server sets no size cap on the log. If appending or syncing fails, affected writes have an unknown outcome and later writes are refused. GET still reads the last published values. Restarting keeps the old records. Compaction and rollover are [deliberately omitted extensions](architecture.md#7-compaction).
 
 ## Controls
 
@@ -48,4 +54,4 @@ Every successful SET consumes log space, including same-size or shrinking overwr
 
 Neither server supports fault controls or experimental modes. Append and sync errors disable later writes. See [validation coverage](validation.md) for checks of these guarantees and their limits.
 
-Neither server exports metrics. Byte counters enforce admission and logical quotas, not disk headroom. Benchmark results apply to their recorded source revisions and counter definitions.
+Neither server exports metrics. The byte counters track memory limits and current key and value sizes. They do not check free disk space.

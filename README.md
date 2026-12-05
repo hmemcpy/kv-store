@@ -2,51 +2,53 @@
 
 A small Rust key-value store with GET, SET, and persistence across restart. Current values live in memory; writes go to one binary append-only file, `append.aof`.
 
-Start with the [architecture walkthrough](docs/architecture.md). It links each component to its code and keeps interview questions beside the relevant design choices. The [demo below](#end-to-end-demo-blocking-server) uses the blocking server and console. `cargo build` builds only those two packages.
+The [architecture walkthrough](docs/architecture.md) explains how the store works and why it was built this way. The [demo below](#end-to-end-demo-blocking-server) uses the blocking server and console. These are the two packages built by `cargo build`.
 
-Operational code lives in `crates/`. Correctness tests and the subprocess validator live in `tests/`. Performance comparisons are recorded in the architecture Q&A with links to Git history; benchmark code is not maintained here.
+The server and client are in `crates/`. Tests are in `tests/`. The architecture Q&A links to the benchmark code and results in Git history.
 
 ## Contract
 
-- GET and SET use Redis's RESP2 wire format, but the server is not a full Redis implementation. Keys and values are bytes; empty differs from missing.
-- OK follows file sync and the memory-map update. A later overwrite may replace the value before the reply arrives.
+- GET and SET use Redis's RESP2 wire format. They are the only supported commands. Keys and values are bytes, and an empty value is distinct from a missing key.
+- The server replies `OK` after it syncs the file and updates the map. Another write may replace the value before the reply arrives.
 - Connections run commands in order. Other connections can read committed values while the writer waits for disk.
 - Clients are trusted and connect only over loopback. The live dataset fits in RAM.
 
-Durability assumes the filesystem and device honor sync. A lost reply leaves the write's outcome uncertain; the client does not retry automatically. Checksums detect damaged records, but not deletion of whole records. Recovery repairs only an incomplete final record. [Guarantees and limits](docs/design.md).
+Durability depends on the filesystem and disk honoring sync. If a SET loses its reply, the write may still have committed. The client never resends the failed command. Recovery trims an incomplete last record. Checksums can detect damage within a record. Deleting a whole record can go undetected. [Guarantees and limits](docs/design.md).
 
-The AOF grows without a cap. There is no compaction, rollover, format migration, authentication, or replication. Use a fresh directory for the first run. Append or sync failure disables writes; GET can still read the last published map. [Omissions and possible extensions](docs/architecture.md#7-compaction).
+The AOF grows with each write. Compaction, rollover, format migration, authentication, and replication are outside the demo. If an append or sync fails, the server refuses new writes and keeps serving reads from the last map it published. [Omissions and possible extensions](docs/architecture.md#7-compaction).
 
 ## Documentation
 
-- [Architecture](docs/architecture.md): contracts, ownership, request paths, recovery, compaction, limits, and improvement considerations, with inline reviewer questions and assignment quotes.
-- [Expectations vs reality](docs/expectations-vs-reality.md): questions indexed by design topic.
-- [Design specification](docs/design.md): invariants and correctness requirements.
-- [Validation coverage](docs/validation.md): checks and their limits.
+- [Architecture](docs/architecture.md) walks through the code and explains the trade-offs.
+- [Interview walkthrough](docs/interview-walkthrough.md) has a talk track, demo steps, and questions.
+- [Interview questions by topic](docs/expectations-vs-reality.md) links to answers in the architecture guide.
+- [Correctness requirements](docs/design.md) states what the server promises.
+- [Validation](docs/validation.md) lists what the tests check and where coverage ends.
 
 ## Build and validate
 
-GitHub hosts the repository only; there is no CI or GitHub Actions compute. Run tests at the end of implementation in an Amp orb. Install Rust 1.91.1 with rustfmt and Clippy, or run `bash .agents/setup` in a fresh Linux orb. For final validation, run:
+Run the full check in a Linux Amp orb with Rust 1.91.1, rustfmt, and Clippy. On a fresh orb, `bash .agents/setup` installs the toolchain. GitHub hosts the code. The repository has no CI workflow.
 
 ```sh
 bash scripts/check.sh
 ```
 
-This checks formatting, compilation, Clippy, Rust tests, and 17 subprocess scenarios against each server, including Tokio. See [validation coverage and limits](docs/validation.md). Restart tests and the independent persistence model do not certify physical power-loss behavior.
+The script checks formatting, runs Clippy and the Rust tests, and runs 17 scenarios against each server over TCP. See [what those tests cover](docs/validation.md).
 
 ## End-to-end demo (blocking server)
 
 Use the blocking `kv-server` for the demo. In the first terminal, start it with a new empty data directory:
 
 ```sh
-cargo run --release -p kv-store --bin kv-server -- --data-dir ./data --bind 127.0.0.1:6379 --tenant 1 --io-timeout-ms 60000
+demo_dir=$(mktemp -d)
+cargo run --release -p kv-store --bin kv-server -- --data-dir "$demo_dir" --bind 127.0.0.1:6379 --tenant 1 --io-timeout-ms 60000
 ```
 
-Run only one owner of a data directory. Type `shutdown` on the server's stdin for orderly draining. The server prints its bound address after durable initialization and recovery. See [storage format and options](docs/storage-format.md) and [subprocess validation](docs/validation.md).
+Only one server can use a data directory at a time. The server prints its address once the log is ready. Type `shutdown` in its terminal to let accepted writes finish before it exits. See [storage format and options](docs/storage-format.md) and [subprocess validation](docs/validation.md).
 
 ### Connect the console
 
-The standalone `kv-client` crate provides a blocking, binary-safe Rust client. Its console uses clap for options and anyhow for error context. Both server implementations use the same protocol; validation reuses this client. See [the client API and console guide](crates/client/README.md) for reply types, timeouts, error handling and byte escapes.
+The console uses the same Rust client as the tests. It works with either server. See the [client guide](crates/client/README.md) for reply types, timeouts, and byte escapes.
 
 The demo's `--io-timeout-ms 60000` allows a minute to type each command; the server's default idle/request deadline remains five seconds. Start the console in a second terminal:
 
@@ -61,19 +63,18 @@ kv> GET greeting
 "hello world"
 kv> GET missing
 (nil)
-kv> QUIT
 ```
 
-Commands can also come from piped stdin. `QUIT` and EOF close the client, not the server. The client never retries a write automatically; a lost acknowledgement may mean the write committed.
+You can also pipe commands into the console. `QUIT` or EOF ends the console session.
 
-To check persistence, type `shutdown` in the server terminal, then rerun the same server command with the same data directory. Reconnect the console and run `GET greeting`; it should still return `"hello world"`.
+To see recovery and reconnect in one session, leave the console open, type `shutdown` in the server terminal, then restart the server with the same address and data directory. The first `GET greeting` discovers the closed connection and shows `kv (disconnected)>`. Enter `GET greeting` again. The console opens a fresh connection and reads `"hello world"`.
 
 The [process interface](docs/interfaces.md) lists startup options, readiness output, and shutdown behavior.
 
 <details>
 <summary>Optional Tokio transport (outside the default build)</summary>
 
-The `kv-tokio-server` package changes only connection scheduling. Its [entry point](crates/tokio-server/src/main.rs) delegates to a private [transport module](crates/tokio-server/src/transport.rs). It uses the same configuration, decoder, byte accounting, writer, and recovery. Recovery and writer shutdown run outside the async runtime; file synchronization stays on dedicated threads.
+The [Tokio server](crates/tokio-server/src/transport.rs) uses async tasks for connections. It shares the configuration, decoder, memory limits, writer, and recovery code with the blocking server. The writer still syncs the file on its own thread.
 
 Build it explicitly with `cargo build --locked -p kv-tokio-server`. It accepts the same server options. `scripts/check.sh` always validates both transports, even though ordinary `cargo build` omits Tokio. The blocking server remains the demo path.
 

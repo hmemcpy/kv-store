@@ -1,6 +1,6 @@
 # KV store: expectations vs reality
 
-Questions and answers by topic in the [server architecture](architecture.md). Its **alternatives considered** sections explain the choices, measured tradeoffs, and reasons for adoption or rejection.
+Find an interview question below, then follow the link to the answer and any measurements. The [interview walkthrough](interview-walkthrough.md) has the talk and demo.
 
 | Interview question | Read it in context |
 | --- | --- |
@@ -16,4 +16,4 @@ Questions and answers by topic in the [server architecture](architecture.md). It
 | Which tradeoffs do the results support? Why keep correctness tests but not benchmarks? What remains unverified? How were the newer numbers measured? | [Evidence and open questions](architecture.md#validation) |
 | Which changes were built, then set aside? What would each change do, and how would it be checked? | [Improvement considerations](architecture.md#improvement-considerations) |
 
-Each answer links to the relevant evidence in Git history. Measurements apply to those revisions and workloads, not to every machine or later implementation. [Validation coverage](validation.md) states the maintained correctness checks and their gaps.
+Benchmark links go to the measured revisions and workloads in Git history. The [validation guide](validation.md) lists the checks that still run.

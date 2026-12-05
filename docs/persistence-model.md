@@ -1,16 +1,16 @@
 # Persistence model and operation histories
 
-`kv-persistence-model`, under `tests/persistence-model`, is a safe Rust crate with no external dependencies. It checks a model of the storage ordering and checks recorded client histories separately. It does not run or share implementation code with the server.
+`tests/persistence-model` contains two independent checks. One explores what a crash could leave in a small model of the log. The other checks whether a history of client replies and recovered values is possible. Neither runs the server.
 
 ## What can survive a crash
 
-The model separates the log's issued bytes from its stable bytes, and tracks whether its name is durable. File sync makes the current bytes and length stable, not the name. Directory sync makes the name stable, not the contents. After a crash, the selected bytes become the starting point for the next process.
+The model tracks bytes written and bytes synced. It also tracks whether the log's name will survive. File sync saves the bytes and length. Directory sync saves the name. After a crash, the next process starts with whatever survived.
 
 An unsynced log name can survive or disappear. A synced name must survive. The model has one file and no renames or multi-file installation.
 
-For an append without a pending truncate, the model tries every persisted length from the stable length through the issued length, inclusive. This includes no additional bytes, complete unsynced records, and a cut inside any issued record. An uncertain append or sync gives no new minimum stable length. Apart from an issued truncate or overwrite, the model does not lose stable bytes. It does not fabricate bytes or introduce holes or bit flips.
+For an append, the model tries every possible file length between the last sync and the last byte written. That includes losing the whole append, keeping whole unsynced records, or cutting off a record partway through. A failed append or sync leaves the previous minimum in place. The model keeps previously synced bytes unless a truncate or overwrite could affect them. The bytes it considers come from writes, without holes or bit flips.
 
-Recovery replays complete four-byte fixture records in order and reports leftover bytes. Each write has a distinct ID in writer order, even when values are equal. The report checks that the final map matches some accepted writer prefix, that every published and acknowledged write is represented or superseded on its own tenant/key, and that no definite rejection was published or replayed. It also rejects acknowledgement without publication. `persistence::run_scenario` returns the visible map and distinct crash outcomes for each boundary.
+Recovery replays complete four-byte fixture records in order and reports leftover bytes. Each write has a distinct ID in writer order, even when values are equal. The report checks that recovery could have stopped at some point in the writer's accepted order. Each published or acknowledged write must survive, or a later write to the same tenant and key must replace it. Rejected writes must stay out of the live map and replay. An acknowledgement before the map update is an error. `persistence::run_scenario` returns the visible map and distinct crash outcomes for each boundary.
 
 | Boundary | Model expectation |
 | --- | --- |
@@ -42,7 +42,7 @@ A process kill can leave a complete, unsynced SET in the kernel's cache. `Scenar
 
 With log sync before readiness, every later modeled power-loss outcome recovers the newer value. `Scenario::ProcessRestartWithoutSync` shows what can happen if sync runs only after truncation: the ready process can show the new value, then power-loss replay can fall back to the old one (`PublishedWriteLost(2)`). This fixture tests recovery ordering, not actual device writeback.
 
-Historical [syscall traces](results/recovery-sync/) compare recovery with and without file sync, including an injected sync failure. They apply to the recorded segmented implementation, not the current single-file binary. They verify calls and failure handling, not physical persistence.
+Historical traces compare recovery with and without file sync and show an injected failure. They record the calls made by the old segmented implementation. [Recovery traces in Git history](https://github.com/hmemcpy/kv-store/tree/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/results/recovery-sync).
 
 ## How to check a client history
 
@@ -54,7 +54,7 @@ Call `check_history(initial, &operations, recovered)` once per tenant/key. Start
 
 For example: start at `old`; invoke `SET new` at 1; receive `OUTCOME_UNKNOWN` at 2; GET returns `old` in 3–4; recover `new` at 5. Use interval 1–5 for the unknown SET. The checker can put the mutation after the GET. With a definite rejection in 1–2 the recovered `new` has no source. With a successful SET in 1–2 the later `old` GET is invalid.
 
-The checker searches all possible orders consistent with the intervals, memoizing the remaining calls and current value. If a call's predecessors are placed, the next step tries every legal state change for that call. Thus reaching the end answers `Ok(true)`, and exhausting the choices answers `Ok(false)`. Malformed intervals, more than 64 calls per key, or more than 250,000 searched states return `HistoryError` rather than a false verdict. The checker is about externally visible values. It cannot infer log order for overlapping writes or distinguish equal writes. An unknown call with a broad interval can admit orders that a trace with additional writer-order evidence rules out. Use accepted order and unique values where possible for separate replay and prefix assertions; do not weaken committed-call ordering to fit a trace.
+The checker tries orders that fit the call intervals. It remembers combinations of remaining calls and current value so it can skip repeated work. It returns `Ok(true)` when it finds a legal order and `Ok(false)` when it exhausts the choices. Invalid intervals, more than 64 calls per key, or more than 250,000 searched states return `HistoryError`. Replies alone cannot establish the order of overlapping writes or distinguish two writes with the same value. To test log order, use distinct values and record the writer's order separately.
 
 ## Connect these checks to the real server
 
@@ -67,7 +67,7 @@ The model's boundaries must correspond to actual system-call and publication ord
 | Creation | Create the empty log without replacing existing data. Sync the file and its directory before serving. |
 | Recovery | Replay only the append file. Truncate an incomplete tail, then sync the log even if no truncation was needed. Do not serve or append if repair or sync fails. |
 
-This fixture uses short invented encodings, fixed operation counts, and one chosen torn record for repeated restart. It models one pending truncate, not compaction, arbitrary deletion, general rewrites, or storage hardware. It does not model the server's checksums, length decoding, file locks, resource admission, or concurrent scheduling. It establishes no performance comparison and is not proof that the real server implements these transitions. A subprocess kill leaves the OS cache intact; it does not replace power-loss testing.
+The model uses small invented records and a fixed set of operations. It covers one pending truncate and a chosen torn record across restarts. It leaves out compaction, checksums, decoding, locks, resource limits, and concurrent scheduling. Use the subprocess suite to check the real calls and a power-loss test to check actual storage hardware.
 
 ## Run the checks
 
