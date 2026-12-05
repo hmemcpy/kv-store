@@ -5,7 +5,7 @@
 //! finishes then shows in the log, whatever the scheduling. One SET is in
 //! flight at a time, so the k-th `+OK` belongs to the k-th record.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod scenario;
 
 #[cfg(target_os = "linux")]

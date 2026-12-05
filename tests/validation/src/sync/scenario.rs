@@ -1,23 +1,30 @@
-use crate::{Fixture, Result, bulk, equal, error, set};
+#[cfg(target_os = "linux")]
+use crate::{Fixture, bulk, error, set};
+use crate::{Result, equal};
+#[cfg(target_os = "linux")]
 use kv_validation::{Reply, Server};
+use std::{collections::HashMap, path::Path, str::FromStr};
+#[cfg(target_os = "linux")]
 use std::{
     fs,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
-    str::FromStr,
     time::{Duration, Instant},
 };
 
 /// The shim's source travels inside the validator, so the check needs only a C compiler.
+#[cfg(target_os = "linux")]
 const SHIM: &str = include_str!("../../sync_shim.c");
 /// Every sync is held this many milliseconds. A peer reads the store during the hold.
+#[cfg(target_os = "linux")]
 const HOLD_MILLIS: &str = "200";
 /// A value that appears in no request, so the log can follow its first reply.
 const HELD_VALUE: &[u8] = b"held-value-two";
 /// The error the shim injects into one fdatasync.
 const EIO: i32 = 5;
 
+#[cfg(target_os = "linux")]
 pub fn sync_order(binary: &Path) -> Result<()> {
     let f = Fixture::new(binary, "sync-order")?;
     let shim = Shim::compile(f._root.path())?;
@@ -136,11 +143,13 @@ pub fn sync_order(binary: &Path) -> Result<()> {
 }
 
 /// The preload shim, compiled into the scenario's own directory.
+#[cfg(target_os = "linux")]
 struct Shim {
     library: PathBuf,
     directory: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl Shim {
     /// Every problem is an error. The check must not pass or skip when the
     /// server's calls cannot be observed.
@@ -247,7 +256,9 @@ struct Call {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Write,
+    Writev,
     Send,
+    Sendmsg,
     FdatasyncBegin,
     FdatasyncEnd,
     FsyncBegin,
@@ -259,6 +270,13 @@ impl Kind {
         matches!(
             self,
             Kind::FdatasyncBegin | Kind::FdatasyncEnd | Kind::FsyncBegin | Kind::FsyncEnd
+        )
+    }
+
+    fn is_output(self) -> bool {
+        matches!(
+            self,
+            Kind::Write | Kind::Writev | Kind::Send | Kind::Sendmsg
         )
     }
 }
@@ -341,10 +359,11 @@ impl Trace {
         let mut unknown = None;
         let mut unavailable = false;
         let mut first_value = None;
+        let mut socket_windows = HashMap::<i32, Vec<u8>>::new();
         for (position, call) in self.calls.iter().enumerate().skip(ready) {
             let on_log = self.is_log(call);
             match call.kind {
-                Kind::Write if on_log => {
+                Kind::Write | Kind::Writev if on_log => {
                     if failure.is_some() {
                         return Err("the server appended to the log after a sync failed".into());
                     }
@@ -358,7 +377,7 @@ impl Trace {
                 Kind::FsyncEnd if on_log && call.result == 0 => synced = written,
                 _ => {}
             }
-            if !on_log && call.fd > 2 && matches!(call.kind, Kind::Send | Kind::Write) {
+            if !on_log && call.fd > 2 && call.kind.is_output() && call.result > 0 {
                 let reply = call.data.as_slice();
                 if reply.starts_with(b"+OK\r\n") {
                     oks += 1;
@@ -376,12 +395,18 @@ impl Trace {
                     unknown = unknown.or(Some(position));
                 }
                 unavailable |= reply.starts_with(b"-ERR WRITES_UNAVAILABLE");
-                if first_value.is_none()
-                    && reply
+                if first_value.is_none() && !reply.is_empty() {
+                    let window = socket_windows.entry(call.fd).or_default();
+                    window.extend_from_slice(reply);
+                    if window
                         .windows(HELD_VALUE.len())
-                        .any(|window| window == HELD_VALUE)
-                {
-                    first_value = Some((position, synced));
+                        .any(|slice| slice == HELD_VALUE)
+                    {
+                        first_value = Some((position, synced));
+                    } else if window.len() > HELD_VALUE.len() * 2 {
+                        let keep = window.len() - HELD_VALUE.len();
+                        window.drain(..keep);
+                    }
                 }
             }
         }
@@ -393,8 +418,13 @@ impl Trace {
             )
             .into());
         }
-        if held && first_value.is_some_and(|(_, synced)| synced < records.iter().sum::<usize>()) {
-            return Err("a value went out before its record was synced".into());
+        if held {
+            let (_, value_synced) = first_value.ok_or(
+                "the shim logged no reply carrying the held value: it is not intercepting every socket write",
+            )?;
+            if value_synced < records.iter().sum::<usize>() {
+                return Err("a value went out before its record was synced".into());
+            }
         }
         if !failing {
             return match failure {
@@ -426,7 +456,9 @@ fn parse_call(head: &str, path: &str) -> Option<Call> {
     let _stamp = fields.next()?;
     let kind = match fields.next()? {
         "WRITE" => Kind::Write,
+        "WRITEV" => Kind::Writev,
         "SEND" => Kind::Send,
+        "SENDMSG" => Kind::Sendmsg,
         "FDATASYNC_BEGIN" => Kind::FdatasyncBegin,
         "FDATASYNC_END" => Kind::FdatasyncEnd,
         "FSYNC_BEGIN" => Kind::FsyncBegin,
@@ -450,12 +482,13 @@ fn parse_call(head: &str, path: &str) -> Option<Call> {
 
 /// Decodes the hexadecimal payload of a shim line.
 fn hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         return None;
     }
-    text.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| Some(digit(pair[0])? * 16 + digit(pair[1])?))
+    pairs
+        .iter()
+        .map(|&[hi, lo]| Some(digit(hi)? * 16 + digit(lo)?))
         .collect()
 }
 

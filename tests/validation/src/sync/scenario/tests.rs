@@ -147,6 +147,63 @@ fn rejects_a_value_sent_before_its_record_is_synced() {
 }
 
 #[test]
+fn accepts_vectored_and_partial_value_replies_after_sync() {
+    for kind in ["WRITEV", "SENDMSG"] {
+        let whole = startup()
+            + &record(7, 38)
+            + &call("FDATASYNC_BEGIN", 7, 1, LOG)
+            + &call("FDATASYNC_END", 7, 0, LOG)
+            + &reply(OK)
+            + &carrying(kind, 9, VALUE, "socket:[1]");
+        trace(&whole)
+            .check(&[38], true, false)
+            .unwrap_or_else(|e| panic!("{kind} whole: {e}"));
+
+        let partial = startup()
+            + &record(7, 38)
+            + &call("FDATASYNC_BEGIN", 7, 1, LOG)
+            + &call("FDATASYNC_END", 7, 0, LOG)
+            + &reply(OK)
+            + &carrying(kind, 9, &VALUE[..10], "socket:[1]")
+            + &carrying(kind, 9, &VALUE[10..], "socket:[1]");
+        trace(&partial)
+            .check(&[38], true, false)
+            .unwrap_or_else(|e| panic!("{kind} partial: {e}"));
+    }
+}
+
+#[test]
+fn rejects_a_vectored_value_sent_before_its_record_is_synced() {
+    for kind in ["WRITEV", "SENDMSG"] {
+        let text = startup()
+            + &record(7, 38)
+            + &carrying(kind, 9, &VALUE[..10], "socket:[1]")
+            + &carrying(kind, 9, &VALUE[10..], "socket:[1]")
+            + &call("FDATASYNC_BEGIN", 7, 1, LOG)
+            + &call("FDATASYNC_END", 7, 0, LOG)
+            + &reply(OK);
+        assert!(
+            refused(&text, &[38], true, false)
+                .contains("value went out before its record was synced"),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn rejects_a_missing_held_value_observation() {
+    let text = startup()
+        + &record(7, 38)
+        + &call("FDATASYNC_BEGIN", 7, 1, LOG)
+        + &call("FDATASYNC_END", 7, 0, LOG)
+        + &reply(OK);
+    assert!(
+        refused(&text, &[38], true, false)
+            .contains("the shim logged no reply carrying the held value")
+    );
+}
+
+#[test]
 fn rejects_a_missing_ok_reply() {
     let text = startup()
         + &record(7, 38)
