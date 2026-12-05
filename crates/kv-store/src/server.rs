@@ -1,4 +1,4 @@
-use crate::{Command, Config, Engine, Reply, Store, WriteError};
+use crate::{Command, Config, Engine, Key, Reply, Reservation, Store, Value, WriteError};
 use std::{
     io::{self, BufRead, BufReader, IoSlice, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -134,6 +134,7 @@ fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result
             deadline: Instant::now(),
         },
     );
+    let mut set_waiter = SetWaiter::new();
     while !store.is_stopping() {
         wire.get_mut().reset(timeout)?;
         let mut decoder = store.decoder();
@@ -174,14 +175,7 @@ fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result
                     );
                 }
                 Ok(Some(Command::Set { key, value })) => {
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    let result =
-                        match store.try_set(key, value, decoder.into_reservation(), move |result| {
-                            let _ = tx.send(result);
-                        }) {
-                            Ok(()) => rx.recv().unwrap_or(Err(WriteError::OutcomeUnknown)),
-                            Err(reason) => Err(reason.into()),
-                        };
+                    let result = set_waiter.submit(store, key, value, decoder.into_reservation());
                     break (result.map_or_else(Reply::Error, |()| Reply::Ok), false);
                 }
                 Err(error) => {
@@ -198,6 +192,54 @@ fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result
         }
     }
     Ok(())
+}
+
+struct ReplyChannel(mpsc::SyncSender<(Self, Result<(), WriteError>)>);
+
+/// Reuses one bounded reply channel across sequential SETs on a connection.
+/// While a SET is in flight, the callback holds the only sender, so a writer
+/// panic still disconnects `rx` instead of deadlocking.
+struct SetWaiter {
+    tx: Option<ReplyChannel>,
+    rx: mpsc::Receiver<(ReplyChannel, Result<(), WriteError>)>,
+}
+
+impl SetWaiter {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::sync_channel(1);
+        Self {
+            tx: Some(ReplyChannel(tx)),
+            rx,
+        }
+    }
+
+    fn submit(
+        &mut self,
+        store: &Store,
+        key: Key,
+        value: Value,
+        reservation: Reservation,
+    ) -> Result<(), WriteError> {
+        let tx = match self.tx.take() {
+            Some(tx) => tx,
+            None => {
+                let (tx, rx) = mpsc::sync_channel(1);
+                self.rx = rx;
+                ReplyChannel(tx)
+            }
+        };
+        store.try_set(key, value, reservation, move |result| {
+            let next = ReplyChannel(tx.0.clone());
+            let _ = tx.0.send((next, result));
+        })?;
+        match self.rx.recv() {
+            Ok((tx, result)) => {
+                self.tx = Some(tx);
+                result
+            }
+            Err(_) => Err(WriteError::OutcomeUnknown),
+        }
+    }
 }
 
 struct Socket {
