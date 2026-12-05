@@ -1,9 +1,9 @@
 use kv_store::{
     Command, Config, Engine, ReadError, Rejection, Reply, ReplyWire, Store, WriteError,
+    announce_listening, is_expected_disconnect, spawn_stdin_shutdown,
 };
 use std::{
-    io::{self, BufRead, IoSlice, Write},
-    thread,
+    io::{self, IoSlice},
     time::Duration,
 };
 use tokio::{
@@ -31,38 +31,16 @@ pub(super) fn run(config: Config) -> io::Result<()> {
 
 async fn serve(listener: TcpListener, config: &Config, store: Store) -> io::Result<()> {
     let (shutdown, mut stopped) = watch::channel(false);
-    let stdin = {
-        let store = store.clone();
-        let shutdown = shutdown.clone();
-        thread::Builder::new()
-            .name("kv-stdin".into())
-            .spawn(move || {
-                for line in io::stdin().lock().lines() {
-                    match line {
-                        Ok(line) if line == "shutdown" => {
-                            store.stop_admission();
-                            let _ = shutdown.send(true);
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            eprintln!("stdin: {error}");
-                            break;
-                        }
-                    }
-                }
-            })?
-    };
     {
-        let mut stdout = io::stdout().lock();
-        writeln!(stdout, "LISTENING {}", listener.local_addr()?)?;
-        stdout.flush()?;
+        let shutdown = shutdown.clone();
+        store.on_stop(move || {
+            let _ = shutdown.send(true);
+        });
     }
+    let stdin = spawn_stdin_shutdown(store.clone())?;
+    announce_listening(listener.local_addr()?)?;
 
     let mut connections = JoinSet::new();
-    // Fatal publication failure can stop the store without a command on stdin.
-    let mut health_check = tokio::time::interval(Duration::from_millis(2));
-    health_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = loop {
         if store.is_stopping() {
             break Ok(());
@@ -73,7 +51,6 @@ async fn serve(listener: TcpListener, config: &Config, store: Store) -> io::Resu
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 connection_result(result);
             }
-            _ = health_check.tick() => {}
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) if connections.len() < config.connection_limit() && !store.is_stopping() => {
                     if let Err(error) = socket.set_nodelay(true) {
@@ -105,15 +82,7 @@ async fn serve(listener: TcpListener, config: &Config, store: Store) -> io::Resu
 fn connection_result(result: Result<io::Result<()>, tokio::task::JoinError>) {
     match result {
         Ok(Ok(())) => {}
-        Ok(Err(error))
-            if matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::WouldBlock
-            ) => {}
+        Ok(Err(error)) if is_expected_disconnect(&error) => {}
         Ok(Err(error)) => eprintln!("connection: {error}"),
         Err(error) => eprintln!("connection task: {error}"),
     }

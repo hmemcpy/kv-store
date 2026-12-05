@@ -18,7 +18,7 @@ mod writer;
 pub use budget::Reservation;
 pub use config::{Config, WireLimits};
 pub use engine::{Engine, ReadLease, Store};
-pub use server::run;
+pub use server::{announce_listening, is_expected_disconnect, run, spawn_stdin_shutdown};
 use std::{fmt, sync::Arc};
 pub use wire::{DecodeError, Decoder, Reply, ReplyWire};
 

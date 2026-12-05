@@ -210,7 +210,7 @@ An uncertain switch would stop maintenance. Recovery and temporary-file cleanup 
 
 The tests check that the server enforces these limits. Use workload measurements to size them for a deployment. Map overhead, thread stacks, and allocator overhead use additional RAM. The log grows separately on disk.
 
-[`Config`](../crates/kv-store/src/config.rs) defines defaults and checked overrides. Both servers use clap derives for argument parsing and help, with explicit checks for store limits before startup. Their entry points use anyhow for runtime error context; engine errors stay typed. [Full limits](storage-format.md#serving-limits-and-disk-space) distinguish admission settings from fixed storage bounds. Internal knobs are a 4 KiB connection buffer, a 64 KiB append buffer, and a 2 ms listener/shutdown poll. The writer blocks on its queue when idle.
+[`Config`](../crates/kv-store/src/config.rs) defines defaults and checked overrides. Both servers use clap derives for argument parsing and help, with explicit checks for store limits before startup. Their entry points use anyhow for runtime error context; engine errors stay typed. [Full limits](storage-format.md#serving-limits-and-disk-space) distinguish admission settings from fixed storage bounds. Internal knobs are a 4 KiB connection read buffer and a reusable append buffer trimmed back to 64 KiB after large batches. Both the listener and the writer block when idle and wake directly on shutdown.
 
 ### Alternatives considered: limits and connection handling
 

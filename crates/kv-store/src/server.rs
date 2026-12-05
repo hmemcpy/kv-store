@@ -4,75 +4,83 @@ use crate::{
 };
 use std::{
     io::{self, BufRead, BufReader, IoSlice, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::mpsc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+pub fn spawn_stdin_shutdown(store: Store) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("kv-stdin".into())
+        .spawn(move || {
+            for line in io::stdin().lock().lines() {
+                match line {
+                    Ok(line) if line == "shutdown" => {
+                        store.stop_admission();
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("stdin: {e}");
+                        break;
+                    }
+                }
+            }
+        })
+}
+
+pub fn announce_listening(addr: SocketAddr) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "LISTENING {addr}")?;
+    stdout.flush()
+}
+
+pub fn is_expected_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+    )
+}
+
 pub fn run(config: Config) -> io::Result<()> {
     config.validate()?;
     let listener = TcpListener::bind(config.bind)?;
-    listener.set_nonblocking(true)?;
+    let listen_addr = listener.local_addr()?;
     let engine = Engine::start(config.clone())?;
     let store = engine.store();
-    let stdin = {
-        let store = store.clone();
-        thread::Builder::new()
-            .name("kv-stdin".into())
-            .spawn(move || {
-                for line in io::stdin().lock().lines() {
-                    match line {
-                        Ok(line) if line == "shutdown" => {
-                            store.stop_admission();
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            eprintln!("stdin: {e}");
-                            break;
-                        }
-                    }
-                }
-            })?
-    };
-    {
-        let mut stdout = io::stdout().lock();
-        writeln!(stdout, "LISTENING {}", listener.local_addr()?)?;
-        stdout.flush()?;
-    }
+    store.on_stop(move || {
+        let _ = TcpStream::connect_timeout(&listen_addr, Duration::from_millis(100));
+    });
+    let stdin = spawn_stdin_shutdown(store.clone())?;
+    announce_listening(listen_addr)?;
     let mut workers = Vec::<Worker>::new();
     let result = loop {
-        let mut i = 0;
-        while i < workers.len() {
-            if workers[i].thread.is_finished() {
-                workers.swap_remove(i).join();
-            } else {
-                i += 1;
-            }
-        }
+        reap_finished(&mut workers);
         if store.is_stopping() {
             break Ok(());
         }
         match listener.accept() {
-            Ok((socket, _)) if workers.len() == config.connections => {
-                drop(socket);
-            }
-            Ok((socket, _)) if !store.is_stopping() => {
-                match Worker::start(socket, config.timeout, store.clone()) {
-                    Ok(worker) => workers.push(worker),
-                    Err(e) => eprintln!("starting connection: {e}"),
+            Ok((socket, _)) => {
+                if store.is_stopping() {
+                    drop(socket);
+                    break Ok(());
+                }
+                reap_finished(&mut workers);
+                if workers.len() == config.connections {
+                    drop(socket);
+                } else {
+                    match Worker::start(socket, config.timeout, store.clone()) {
+                        Ok(worker) => workers.push(worker),
+                        Err(e) => eprintln!("starting connection: {e}"),
+                    }
                 }
             }
-            Ok(_) => break Ok(()),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                thread::sleep(Duration::from_millis(2));
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => break Err(e),
         }
     };
@@ -89,6 +97,17 @@ pub fn run(config: Config) -> io::Result<()> {
     }
     let stopped = engine.stop();
     result.and(stopped)
+}
+
+fn reap_finished(workers: &mut Vec<Worker>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].thread.is_finished() {
+            workers.swap_remove(i).join();
+        } else {
+            i += 1;
+        }
+    }
 }
 
 struct Worker {
@@ -113,15 +132,7 @@ impl Worker {
     fn join(self) {
         match self.thread.join() {
             Ok(Ok(())) => {}
-            Ok(Err(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::WouldBlock
-                ) => {}
+            Ok(Err(e)) if is_expected_disconnect(&e) => {}
             Ok(Err(e)) => eprintln!("connection: {e}"),
             Err(_) => eprintln!("connection worker panicked"),
         }

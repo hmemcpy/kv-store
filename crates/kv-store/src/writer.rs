@@ -1,6 +1,7 @@
 use crate::{
     Config, Key, Rejection, Reservation, SharedValue, TenantId, Value, WriteError,
     disk::Directory,
+    engine::StopSignal,
     format::{self, VerifiedRecord},
     map::{Recovered, Tenant},
 };
@@ -81,7 +82,7 @@ struct WriteJob {
 pub(crate) struct Writer {
     _dir: Arc<Directory>,
     config: Arc<Config>,
-    stopping: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     disabled: Arc<AtomicBool>,
     tenant: Arc<Tenant>,
     tenant_logical: usize,
@@ -96,7 +97,7 @@ impl Writer {
     pub(crate) fn recover(
         dir: Arc<Directory>,
         config: Arc<Config>,
-        stopping: Arc<AtomicBool>,
+        stop: Arc<StopSignal>,
         disabled: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let mut configured = Recovered::default();
@@ -140,7 +141,7 @@ impl Writer {
         Ok(Self {
             _dir: dir,
             config,
-            stopping,
+            stop,
             disabled,
             tenant,
             tenant_logical,
@@ -183,7 +184,7 @@ impl Writer {
 
     fn integrity_failure(&self, phase: &str) {
         self.fail_closed(phase, &io::Error::other("tenant map poisoned"));
-        self.stopping.store(true, Release);
+        self.stop.trigger();
     }
 
     fn process(&mut self, batch: Batch) {

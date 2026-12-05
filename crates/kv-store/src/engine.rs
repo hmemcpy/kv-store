@@ -30,10 +30,49 @@ pub struct Engine {
 #[derive(Clone)]
 pub struct Store(Arc<Core>, Arc<Tenant>);
 
+pub(crate) struct StopSignal {
+    stopped: AtomicBool,
+    wake: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            wake: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Acquire)
+    }
+
+    pub(crate) fn on_stop(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut slot = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped.load(Acquire) {
+            drop(slot);
+            callback();
+        } else {
+            *slot = Some(Box::new(callback));
+        }
+    }
+
+    pub(crate) fn trigger(&self) {
+        let callback = {
+            let mut slot = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+            self.stopped.store(true, Release);
+            slot.take()
+        };
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
 struct Core {
     config: Arc<Config>,
     inflight: Arc<AtomicU64>,
-    stopping: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     disabled: Arc<AtomicBool>,
     admission: Mutex<Option<SyncSender<QueuedSet>>>,
 }
@@ -54,14 +93,14 @@ impl Engine {
     pub fn start(config: Config) -> io::Result<Self> {
         config.validate()?;
         let data = Directory::prepare_path(&config.data_dir)?;
-        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(StopSignal::new());
         let disabled = Arc::new(AtomicBool::new(false));
         let dir = Arc::new(Directory::lock(data)?);
         let config = Arc::new(config);
         let writer = Writer::recover(
             Arc::clone(&dir),
             Arc::clone(&config),
-            Arc::clone(&stopping),
+            Arc::clone(&stop),
             Arc::clone(&disabled),
         )?;
         let tenant = writer.tenant();
@@ -74,7 +113,7 @@ impl Engine {
                 Arc::new(Core {
                     config,
                     inflight: Arc::new(AtomicU64::new(0)),
-                    stopping,
+                    stop,
                     disabled,
                     admission: Mutex::new(Some(tx)),
                 }),
@@ -176,12 +215,17 @@ impl Store {
     }
 
     pub fn is_stopping(&self) -> bool {
-        self.0.stopping.load(Acquire)
+        self.0.stop.is_stopped()
+    }
+
+    pub fn on_stop(&self, callback: impl FnOnce() + Send + 'static) {
+        self.0.stop.on_stop(callback);
     }
 
     pub fn stop_admission(&self) {
         let mut gate = self.0.admission.lock().unwrap_or_else(|e| e.into_inner());
-        self.0.stopping.store(true, Release);
         gate.take();
+        drop(gate);
+        self.0.stop.trigger();
     }
 }
