@@ -5,7 +5,11 @@ use crate::{
 use std::{
     io::{self, BufRead, BufReader, IoSlice, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::AcqRel},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -59,6 +63,7 @@ pub fn run(config: Config) -> io::Result<()> {
     let stdin = spawn_stdin_shutdown(store.clone())?;
     announce_listening(listen_addr)?;
     let mut workers = Vec::<Worker>::new();
+    let active = Arc::new(AtomicUsize::new(0));
     let result = loop {
         reap_finished(&mut workers);
         if store.is_stopping() {
@@ -71,10 +76,11 @@ pub fn run(config: Config) -> io::Result<()> {
                     break Ok(());
                 }
                 reap_finished(&mut workers);
-                if workers.len() == config.connections {
+                if active.load(std::sync::atomic::Ordering::Acquire) >= config.connections {
                     drop(socket);
                 } else {
-                    match Worker::start(socket, config.timeout, store.clone()) {
+                    match Worker::start(socket, config.timeout, store.clone(), Arc::clone(&active))
+                    {
                         Ok(worker) => workers.push(worker),
                         Err(e) => eprintln!("starting connection: {e}"),
                     }
@@ -110,19 +116,47 @@ fn reap_finished(workers: &mut Vec<Worker>) {
     }
 }
 
+struct ActiveSlot(Arc<AtomicUsize>);
+
+impl ActiveSlot {
+    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AcqRel);
+    }
+}
+
 struct Worker {
     socket: TcpStream,
     thread: JoinHandle<io::Result<()>>,
 }
 
 impl Worker {
-    fn start(socket: TcpStream, timeout: Duration, store: Store) -> io::Result<Self> {
+    fn start(
+        socket: TcpStream,
+        timeout: Duration,
+        store: Store,
+        active: Arc<AtomicUsize>,
+    ) -> io::Result<Self> {
         socket.set_nonblocking(false)?;
         socket.set_nodelay(true)?;
         let control = socket.try_clone()?;
+        let slot = ActiveSlot::acquire(active);
         let thread = thread::Builder::new()
             .name("kv-client".into())
-            .spawn(move || connection(socket, timeout, &store))?;
+            .spawn(move || {
+                let result = connection(&socket, timeout, &store);
+                // Release the slot before sending FIN so a client reconnecting on EOF
+                // immediately sees the freed capacity even before this thread is reaped.
+                drop(slot);
+                let _ = socket.shutdown(Shutdown::Both);
+                result
+            })?;
         Ok(Self {
             socket: control,
             thread,
@@ -139,7 +173,7 @@ impl Worker {
     }
 }
 
-fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result<()> {
+fn connection(socket: &TcpStream, timeout: Duration, store: &Store) -> io::Result<()> {
     const CONNECTION_READ_BUFFER_BYTES: usize = 4 * 1024;
     let mut wire = BufReader::with_capacity(
         CONNECTION_READ_BUFFER_BYTES,
@@ -254,12 +288,12 @@ impl SetWaiter {
     }
 }
 
-struct Socket {
-    socket: TcpStream,
+struct Socket<'a> {
+    socket: &'a TcpStream,
     deadline: Instant,
 }
 
-impl Socket {
+impl Socket<'_> {
     fn reset(&mut self, timeout: Duration) -> io::Result<()> {
         self.deadline = Instant::now()
             .checked_add(timeout)
@@ -275,13 +309,13 @@ impl Socket {
     }
 }
 
-impl Read for Socket {
+impl Read for Socket<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.socket.set_read_timeout(Some(self.time_left()?))?;
         self.socket.read(bytes)
     }
 }
-impl Write for Socket {
+impl Write for Socket<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.socket.set_write_timeout(Some(self.time_left()?))?;
         self.socket.write(bytes)
