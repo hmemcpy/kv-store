@@ -8,7 +8,7 @@ Read [docs/architecture.md](docs/architecture.md) for the full design document, 
 
 - **Strict write promise:** `SET` returns `+OK` only after the record is appended, synced with `fdatasync`, and published to the in-memory map.
 - **Non-blocking reads during disk sync:** `GET` takes a short read lock on `RwLock<HashMap<Key, Arc<Value>>>`, releases it immediately, and streams the shared value with vectored I/O (`writev`)—no reply copy and no disk wait.
-- **Zero-dependency RESP2 codec & bounded memory:** A direct codec and slice-fed `FrameReader` decode bulk arguments straight into owned buffers under a shared in-flight byte budget (`Reservation` / `ReadLease`), with static slices for status and error replies.
+- **Direct RESP2 codec & bounded memory:** A zero-dependency codec and slice-fed `FrameReader` decode bulk arguments straight into owned buffers under a shared in-flight byte budget (`Reservation` / `ReadLease`), with static slices for status and error replies.
 - **Single writer with opportunistic batching:** One dedicated writer thread orders writes, shares one `fdatasync` across already-waiting requests (no artificial timer delay), and reuses its append buffer.
 - **Honest failure semantics:** Definite rejections (`BUSY`, `QUOTA_EXCEEDED`, `TOO_LARGE`, `WRITES_UNAVAILABLE`) mean nothing reached the log; append/sync errors return `OUTCOME_UNKNOWN`, disable later writes, and keep serving reads from the last published map. Clients never auto-retry.
 - **Safe startup & crash recovery:** An OS-backed `LOCK` file prevents competing servers; recovery verifies two CRC-32C checksums per record, trims an incomplete tail, and syncs the log and directory before serving.

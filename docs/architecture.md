@@ -115,7 +115,7 @@ For `SET greeting "hello"`:
 
 1. **Read and enqueue:** `Decoder` checks limits, reserves frame bytes, reads key/value straight into owned `Vec<u8>`s, and shrinks the reservation to payload bytes. `Store::try_set` enqueues a `QueuedSet` onto the bounded `mpsc::sync_channel` without blocking (returning `BUSY` immediately if full). Each blocking connection reuses one completion channel (`SetWaiter`) across sequential `SET`s while transferring sole sender ownership to the callback so a writer panic cannot deadlock.
 2. **Batch and plan:** `Writer::run` blocks on `rx.recv()` for one `QueuedSet`, then non-blockingly drains already-waiting jobs with `rx.try_recv()` up to `--batch-bytes` (no timer delay). `Writer::plan` evaluates tenant and node quotas in exact arrival order (accounting for earlier writes to the same key in the same batch) and pre-reserves map capacity for new keys. If `try_reserve` fails under memory pressure, existing-key overwrites that need no new slots still proceed.
-3. **Append and sync:** Accepted `WriteJob`s are encoded into a reusable `append_buf` (trimmed back to 64 KiB after oversized batches), written to `append.aof` in one `write_all`, and durably flushed with `File::sync_data()` (`fdatasync`).
+3. **Append and sync:** Accepted `WriteJob`s are encoded into a reusable `append_buffer` (which grows up to `--batch-bytes` during encoding and is trimmed back to 64 KiB afterward), written to `append.aof` in one `write_all`, and durably flushed with `File::sync_data()` (`fdatasync`).
 4. **Publish:** Under a short write lock, `Writer::publish` moves each `(Key, Arc<Value>)` directly into the map and drops its `Reservation`—no map lock is ever held during disk or socket I/O.
 5. **Reply:** Only after publish succeeds does the writer invoke each completion callback with `Ok(())`. The connection writes `+OK\r\n` before decoding its next command.
 
@@ -157,7 +157,7 @@ Either would violate the contract: a crash could lose an acknowledged write or l
 On the test VM, appending a small record took ~0.7 µs, while `fdatasync` on a growing file took ~406 µs (~100 µs inside a pre-sized file because metadata/block allocation is avoided). Memory-mapped `msync` was similar or slower (~443 µs at 4 KiB, ~1,851 µs at 1 MiB) and turns I/O errors into signals instead of `io::Error`s we can report cleanly ([sync methods][throughput-study]).
 
 **Can one connection execute pipelined commands concurrently?**
-No—waiting for a `SET` to finish before handling the next command on that connection guarantees session order (`SET k v` followed by `GET k` on the same socket always sees `v`). Grouping consecutive pipelined `SET`s on one connection is a documented deferred optimization (see §9).
+No—waiting for a `SET` to finish before handling the next command on that connection guarantees session order (`SET k v` followed by `GET k` on the same socket sees `v` or a later overwrite). Grouping consecutive pipelined `SET`s on one connection is a documented deferred optimization (see §9).
 
 ---
 
@@ -179,7 +179,7 @@ ReplyWire::Static(bytes) => out.write_all(bytes),
 ReplyWire::Bulk { header, body } => {
     let mut slices = [
         IoSlice::new(header.as_bytes()), // stack-allocated "$<len>\r\n"
-        IoSlice::new(body),              // Arc<Value> bytes, zero copy
+        IoSlice::new(body),              // Arc<Value> bytes, no app-level reply copy
         IoSlice::new(b"\r\n"),
     ];
     // loop out.write_vectored + IoSlice::advance_slices until drained
@@ -189,7 +189,7 @@ ReplyWire::Bulk { header, body } => {
 ### Q&A: reads
 
 **Why share `Arc<Value>` instead of copying under the read lock?**
-Copying a 1 MiB value under the read lock raised lock hold time from 0.39 µs to 143 µs per `GET` in earlier measurements ([value-sharing trials][core-study]). Combining `Arc<Value>` with vectored writes eliminates copying both under the lock and into a reply buffer, cutting peak memory for large `GET`s in half.
+Copying a 1 MiB value under the read lock raised lock hold time from 0.39 µs to 143 µs per `GET` in earlier measurements ([value-sharing trials][core-study]). Combining `Arc<Value>` with vectored writes eliminates both the copy under the lock and the application-level reply encoding buffer (halving the per-`GET` in-flight budget needed for a large value, though the kernel still copies from user space into socket buffers).
 
 **Why a separate `ReadError` instead of reusing `Rejection`?**
 `Store::get` can only fail with `ReadError::Busy` (in-flight budget exceeded) or `ReadError::Unavailable` (server stopping or poisoned map lock). Separating it ensures a `GET` racing with orderly shutdown closes cleanly instead of replying `-ERR WRITES_UNAVAILABLE`.
@@ -267,6 +267,7 @@ There is no separate committed-length manifest. Whole-record deletion, reorderin
 | `--batch-bytes` | `4 MiB` | Max encoded record bytes per sync (must fit one maximum legal `SET`) |
 | `--io-timeout-ms` | `5000` | Per-frame read and per-reply write deadline (does not bound disk sync) |
 
+- **Quotas are not a total process-memory cap:** `--tenant-quota-bytes`, `--node-quota-bytes`, and `--inflight-bytes` track logical key/value and temporary payload bytes only. Hash table overhead, thread stacks, allocator/entry metadata, per-connection 4 KiB read buffers, and `Writer::append_buffer` (which grows up to `--batch-bytes` while encoding a batch before trimming back to 64 KiB) use additional process memory.
 - **Config separation:** [`Config`](../crates/kv-store/src/config.rs) is a plain struct (`Config::new(data_dir)`) validated by `Config::validate()`; CLI parsing uses a private `clap` wrapper (`Config::parse`). Invalid options exit with status 2 before touching storage; fatal startup/runtime errors exit with status 1.
 - **Readiness & shutdown:** After recovery and durable initialization, the server prints `LISTENING IP:PORT` to stdout. Sending `shutdown` on stdin stops admission, wakes the blocking listener directly via `StopSignal` (no polling loop), shuts down idle connection reads, drains accepted writes, and exits with status 0. Closing stdin alone leaves the server running; `SIGINT`/`SIGTERM` terminate without draining.
 - **Connection cleanup:** Each blocking worker tracks an `ActiveConnectionGuard` counter and calls `socket.shutdown(Shutdown::Both)` on exit, so clients see immediate EOF and freed connection slots without waiting for the accept loop to reap finished threads.
@@ -277,7 +278,7 @@ There is no separate committed-length manifest. Whole-record deletion, reorderin
 A small queue can still hold huge values: with 112 large-value clients, count-only admission held ~112 MiB while the 64 MiB byte budget capped reservations at ~63 MiB ([admission comparison][core-study]).
 
 **What are the internal buffer sizes?**
-A 4 KiB `BufReader` per connection, a 64 KiB `BufReader` for log recovery, and a reusable `Writer::append_buffer` trimmed back to 64 KiB after large batches. Both the listener and the writer block when idle with no polling timers.
+A 4 KiB `BufReader` per connection, a 64 KiB `BufReader` for log recovery, and a reusable `Writer::append_buffer` (which temporarily grows up to `--batch-bytes` while encoding a batch and trims back to 64 KiB afterward). Both the listener and the writer block when idle with no polling timers.
 
 <details>
 <summary>Optional Tokio transport (`crates/tokio-server`)</summary>
