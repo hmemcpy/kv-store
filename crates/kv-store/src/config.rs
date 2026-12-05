@@ -7,6 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+const KIB: usize = 1024;
+const MIB: usize = 1024 * KIB;
+const DEFAULT_MAX_VALUE_BYTES: usize = MIB;
+const DEFAULT_REQUEST_HEADROOM_BYTES: usize = 2 * KIB;
+const DEFAULT_INFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Clone, Parser)]
 #[command(version, about = "Persistent GET/SET server for trusted local clients")]
 pub struct Config {
@@ -23,28 +29,28 @@ pub struct Config {
     #[arg(long = "max-connections", default_value_t = 128)]
     pub(crate) connections: usize,
     /// Maximum key bytes in a new SET
-    #[arg(long = "max-key-bytes", default_value_t = 1024)]
+    #[arg(long = "max-key-bytes", default_value_t = KIB)]
     pub(crate) key: usize,
     /// Maximum value bytes in a new SET
-    #[arg(long = "max-value-bytes", default_value_t = 1 << 20)]
+    #[arg(long = "max-value-bytes", default_value_t = DEFAULT_MAX_VALUE_BYTES)]
     pub(crate) value: usize,
     /// Maximum bytes in one encoded request
-    #[arg(long = "max-request-bytes", default_value_t = (1 << 20) + 2048)]
+    #[arg(long = "max-request-bytes", default_value_t = DEFAULT_MAX_VALUE_BYTES + DEFAULT_REQUEST_HEADROOM_BYTES)]
     pub(crate) request: usize,
     /// Maximum SETs waiting for the writer
     #[arg(long = "queue-capacity", default_value_t = 128)]
     pub(crate) queue: usize,
     /// Shared byte budget for requests, queued writes, and read replies
-    #[arg(long = "inflight-bytes", default_value_t = 64 << 20)]
+    #[arg(long = "inflight-bytes", default_value_t = DEFAULT_INFLIGHT_BYTES)]
     pub(crate) inflight: u64,
     /// Maximum current key/value bytes per tenant
-    #[arg(long = "tenant-quota-bytes", default_value_t = 512 << 20)]
+    #[arg(long = "tenant-quota-bytes", default_value_t = 512 * MIB)]
     pub(crate) tenant_quota: usize,
     /// Maximum current key/value bytes across tenants
-    #[arg(long = "node-quota-bytes", default_value_t = 512 << 20)]
+    #[arg(long = "node-quota-bytes", default_value_t = 512 * MIB)]
     pub(crate) node_quota: usize,
     /// Maximum encoded record bytes per sync
-    #[arg(long = "batch-bytes", default_value_t = 4 << 20)]
+    #[arg(long = "batch-bytes", default_value_t = 4 * MIB)]
     pub(crate) batch: usize,
     /// Deadline for each request read and reply write, not disk sync
     #[arg(long = "io-timeout-ms", default_value = "5000", value_parser = clap::value_parser!(u64).map(Duration::from_millis))]

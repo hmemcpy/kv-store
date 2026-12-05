@@ -126,8 +126,9 @@ impl Worker {
 }
 
 fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result<()> {
+    const CONNECTION_READ_BUFFER_BYTES: usize = 4 * 1024;
     let mut wire = BufReader::with_capacity(
-        4096,
+        CONNECTION_READ_BUFFER_BYTES,
         Socket {
             socket,
             deadline: Instant::now(),

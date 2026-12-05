@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Read, Write};
 #[path = "../../../tests/client/console.rs"]
 mod tests;
 
-const MAX_LINE: usize = 8 << 20;
+const MAX_LINE: usize = 8 * 1024 * 1024;
 const HELP: &str = r#"GET key            Read a value
 SET key value      Write a value and wait for its durable acknowledgement
 HELP               Show this help

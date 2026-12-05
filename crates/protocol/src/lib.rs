@@ -10,7 +10,7 @@ pub use ser::{encode, encoded_len};
 use serde::{Deserialize, Serialize};
 use std::io;
 
-pub const MAX_VALUE_BYTES: usize = 64 << 20;
+pub const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REPLY_BYTES: usize = MAX_VALUE_BYTES + 32;
 pub const MAX_HEADER_BYTES: usize = 64;
 pub const MAX_ARGUMENTS: usize = 8;

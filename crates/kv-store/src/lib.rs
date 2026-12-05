@@ -22,7 +22,7 @@ pub use server::run;
 use std::{fmt, sync::Arc};
 pub use wire::{DecodeError, Decoder, Reply};
 
-pub(crate) const MAX_KEY: usize = 1 << 20;
+pub(crate) const MAX_KEY: usize = 1024 * 1024;
 pub(crate) const MAX_VALUE: usize = kv_protocol::MAX_VALUE_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -290,8 +290,9 @@ impl Writer {
     }
 
     fn append(&mut self, tenant: TenantId, writes: &[WriteJob]) -> Result<(), WriteError> {
+        const APPEND_BUFFER_BYTES: usize = 64 * 1024;
         let append = {
-            let mut out = BufWriter::with_capacity(64 << 10, &mut self.log);
+            let mut out = BufWriter::with_capacity(APPEND_BUFFER_BYTES, &mut self.log);
             let result = write_records(&mut out, tenant, writes).and_then(|()| out.flush());
             // BufWriter::drop would retry buffered writes after a failed flush.
             let _ = out.into_parts();

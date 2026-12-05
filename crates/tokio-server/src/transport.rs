@@ -123,7 +123,8 @@ async fn connection(
     store: Store,
     mut stopped: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let mut wire = BufReader::with_capacity(4096, socket);
+    const CONNECTION_READ_BUFFER_BYTES: usize = 4 * 1024;
+    let mut wire = BufReader::with_capacity(CONNECTION_READ_BUFFER_BYTES, socket);
     while !store.is_stopping() {
         let mut decoder = store.decoder();
         let deadline = deadline_after(Instant::now(), io_timeout)?;
