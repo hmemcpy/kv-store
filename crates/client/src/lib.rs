@@ -137,7 +137,7 @@ impl Client {
     fn receive_reply(&mut self) -> io::Result<Reply> {
         let deadline = deadline(self.timeout)?;
         let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
-        let mut reader = FrameReader::new(false, MAX_REPLY_BYTES);
+        let mut reader = FrameReader::for_response(MAX_REPLY_BYTES);
         loop {
             if self.reader.buffer().is_empty() {
                 self.reader

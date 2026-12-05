@@ -7,46 +7,46 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct Recovered {
-    pub(crate) values: HashMap<Key, SharedValue>,
-    pub(crate) logical: usize,
+    pub(crate) entries: HashMap<Key, SharedValue>,
+    pub(crate) live_bytes: usize,
 }
 
 impl Recovered {
     pub(crate) fn apply(&mut self, key: Key, value: Value) -> io::Result<()> {
-        let val_len = value.as_bytes().len();
-        let logical = if let Some(old) = self.values.get(&key) {
-            (self.logical - old.as_bytes().len())
-                .checked_add(val_len)
+        let value_len = value.as_bytes().len();
+        let live_bytes = if let Some(old) = self.entries.get(&key) {
+            (self.live_bytes - old.as_bytes().len())
+                .checked_add(value_len)
                 .ok_or_else(|| format::invalid("tenant quota accounting overflow"))?
         } else {
             let added = key
                 .as_bytes()
                 .len()
-                .checked_add(val_len)
+                .checked_add(value_len)
                 .ok_or_else(|| format::invalid("tenant quota accounting overflow"))?;
             let next = self
-                .logical
+                .live_bytes
                 .checked_add(added)
                 .ok_or_else(|| format::invalid("tenant quota accounting overflow"))?;
-            self.values.try_reserve(1).map_err(io::Error::other)?;
+            self.entries.try_reserve(1).map_err(io::Error::other)?;
             next
         };
-        self.values.insert(key, Arc::new(value));
-        self.logical = logical;
+        self.entries.insert(key, Arc::new(value));
+        self.live_bytes = live_bytes;
         Ok(())
     }
 }
 
 pub(crate) struct Tenant {
     pub(crate) id: TenantId,
-    index: RwLock<HashMap<Key, SharedValue>>,
+    entries: RwLock<HashMap<Key, SharedValue>>,
 }
 
 impl Tenant {
-    pub(crate) fn new(id: TenantId, values: HashMap<Key, SharedValue>) -> Self {
+    pub(crate) fn new(id: TenantId, entries: HashMap<Key, SharedValue>) -> Self {
         Self {
             id,
-            index: RwLock::new(values),
+            entries: RwLock::new(entries),
         }
     }
 
@@ -55,8 +55,8 @@ impl Tenant {
         key: &Key,
         reservation: &mut Reservation,
     ) -> Result<Option<SharedValue>, ReadError> {
-        let index = self.index.read().map_err(|_| ReadError::Unavailable)?;
-        let Some(value) = index.get(key.as_bytes()) else {
+        let entries = self.entries.read().map_err(|_| ReadError::Unavailable)?;
+        let Some(value) = entries.get(key.as_bytes()) else {
             return Ok(None);
         };
         reservation
@@ -69,27 +69,27 @@ impl Tenant {
         &self,
         f: impl FnOnce(&HashMap<Key, SharedValue>) -> R,
     ) -> Result<R, Rejection> {
-        let index = self
-            .index
+        let entries = self
+            .entries
             .read()
             .map_err(|_| Rejection::WritesUnavailable)?;
-        Ok(f(&index))
+        Ok(f(&entries))
     }
 
     pub(crate) fn write<R>(
         &self,
         f: impl FnOnce(&mut HashMap<Key, SharedValue>) -> R,
     ) -> Result<R, Rejection> {
-        let mut index = self
-            .index
+        let mut entries = self
+            .entries
             .write()
             .map_err(|_| Rejection::WritesUnavailable)?;
-        Ok(f(&mut index))
+        Ok(f(&mut entries))
     }
 
     pub(crate) fn reserve(&self, count: usize) -> Result<(), Rejection> {
-        self.write(|index| {
-            index
+        self.write(|entries| {
+            entries
                 .try_reserve(count)
                 .map_err(|_| Rejection::QuotaExceeded)
         })?

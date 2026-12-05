@@ -1,3 +1,4 @@
 /target/
 /.amp/
 **/*.profraw
+.DS_Store

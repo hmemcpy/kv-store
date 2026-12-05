@@ -6,14 +6,20 @@ const CHECKSUM: usize = 4;
 const RECORD_HEADER: usize = LENGTH_HEADER + CHECKSUM;
 pub(crate) const RECORD_OVERHEAD: usize = 24;
 
-pub(crate) struct VerifiedRecord(TenantId, Key, Value, usize);
+pub(crate) struct VerifiedRecord {
+    pub(crate) tenant: TenantId,
+    pub(crate) key: Key,
+    pub(crate) value: Value,
+    pub(crate) encoded_bytes: usize,
+}
 
+#[cfg(test)]
 impl VerifiedRecord {
     pub(crate) fn into_parts(self) -> (TenantId, Key, Value) {
-        (self.0, self.1, self.2)
+        (self.tenant, self.key, self.value)
     }
     pub(crate) fn encoded_len(&self) -> usize {
-        self.3
+        self.encoded_bytes
     }
 }
 
@@ -110,17 +116,17 @@ pub(crate) fn read_record(input: &mut impl Read, remaining: u64) -> io::Result<R
         return Err(invalid("bad record header checksum"));
     }
     let tenant = TenantId(le_u64(&header[0..8])?);
-    let kl = usize::try_from(le_u32(&header[8..12])?).map_err(io::Error::other)?;
-    let vl = usize::try_from(le_u32(&header[12..16])?).map_err(io::Error::other)?;
-    if kl > MAX_KEY || vl > MAX_VALUE {
+    let key_len = usize::try_from(le_u32(&header[8..12])?).map_err(io::Error::other)?;
+    let value_len = usize::try_from(le_u32(&header[12..16])?).map_err(io::Error::other)?;
+    if key_len > MAX_KEY || value_len > MAX_VALUE {
         return Err(invalid("record lengths exceed format limits"));
     }
-    let encoded = RECORD_OVERHEAD + kl + vl;
-    if remaining < encoded as u64 {
+    let encoded_bytes = RECORD_OVERHEAD + key_len + value_len;
+    if remaining < encoded_bytes as u64 {
         return Ok(Record::ShortTail);
     }
-    let mut key = byte_buffer(kl)?;
-    let mut value = byte_buffer(vl)?;
+    let mut key = byte_buffer(key_len)?;
+    let mut value = byte_buffer(value_len)?;
     input.read_exact(&mut key)?;
     input.read_exact(&mut value)?;
     let mut checksum = [0; CHECKSUM];
@@ -132,12 +138,12 @@ pub(crate) fn read_record(input: &mut impl Read, remaining: u64) -> io::Result<R
     if record_crc != u32::from_le_bytes(checksum) {
         return Err(invalid("bad record checksum"));
     }
-    Ok(Record::Verified(VerifiedRecord(
+    Ok(Record::Verified(VerifiedRecord {
         tenant,
-        Key::new(key).map_err(io::Error::other)?,
-        Value::new(value).map_err(io::Error::other)?,
-        encoded,
-    )))
+        key: Key::new(key).map_err(io::Error::other)?,
+        value: Value::new(value).map_err(io::Error::other)?,
+        encoded_bytes,
+    }))
 }
 
 #[cfg(test)]

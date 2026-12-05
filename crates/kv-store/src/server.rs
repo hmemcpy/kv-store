@@ -76,11 +76,15 @@ pub fn run(config: Config) -> io::Result<()> {
                     break Ok(());
                 }
                 reap_finished(&mut workers);
-                if active.load(std::sync::atomic::Ordering::Acquire) >= config.connections {
+                if active.load(std::sync::atomic::Ordering::Acquire) >= config.max_connections {
                     drop(socket);
                 } else {
-                    match Worker::start(socket, config.timeout, store.clone(), Arc::clone(&active))
-                    {
+                    match Worker::start(
+                        socket,
+                        config.io_timeout,
+                        store.clone(),
+                        Arc::clone(&active),
+                    ) {
                         Ok(worker) => workers.push(worker),
                         Err(e) => eprintln!("starting connection: {e}"),
                     }
@@ -93,7 +97,7 @@ pub fn run(config: Config) -> io::Result<()> {
     store.stop_admission();
     drop(listener);
     for worker in &workers {
-        let _ = worker.socket.shutdown(Shutdown::Read);
+        let _ = worker.shutdown_handle.shutdown(Shutdown::Read);
     }
     for worker in workers {
         worker.join();
@@ -108,7 +112,7 @@ pub fn run(config: Config) -> io::Result<()> {
 fn reap_finished(workers: &mut Vec<Worker>) {
     let mut i = 0;
     while i < workers.len() {
-        if workers[i].thread.is_finished() {
+        if workers[i].worker_thread.is_finished() {
             workers.swap_remove(i).join();
         } else {
             i += 1;
@@ -116,55 +120,57 @@ fn reap_finished(workers: &mut Vec<Worker>) {
     }
 }
 
-struct ActiveSlot(Arc<AtomicUsize>);
+struct ActiveConnectionGuard {
+    active_connections: Arc<AtomicUsize>,
+}
 
-impl ActiveSlot {
-    fn acquire(counter: Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, AcqRel);
-        Self(counter)
+impl ActiveConnectionGuard {
+    fn acquire(active_connections: Arc<AtomicUsize>) -> Self {
+        active_connections.fetch_add(1, AcqRel);
+        Self { active_connections }
     }
 }
 
-impl Drop for ActiveSlot {
+impl Drop for ActiveConnectionGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, AcqRel);
+        self.active_connections.fetch_sub(1, AcqRel);
     }
 }
 
 struct Worker {
-    socket: TcpStream,
-    thread: JoinHandle<io::Result<()>>,
+    shutdown_handle: TcpStream,
+    worker_thread: JoinHandle<io::Result<()>>,
 }
 
 impl Worker {
     fn start(
         socket: TcpStream,
-        timeout: Duration,
+        io_timeout: Duration,
         store: Store,
-        active: Arc<AtomicUsize>,
+        active_connections: Arc<AtomicUsize>,
     ) -> io::Result<Self> {
         socket.set_nonblocking(false)?;
         socket.set_nodelay(true)?;
-        let control = socket.try_clone()?;
-        let slot = ActiveSlot::acquire(active);
-        let thread = thread::Builder::new()
+        let shutdown_handle = socket.try_clone()?;
+        let guard = ActiveConnectionGuard::acquire(active_connections);
+        let worker_thread = thread::Builder::new()
             .name("kv-client".into())
             .spawn(move || {
-                let result = connection(&socket, timeout, &store);
+                let result = connection(&socket, io_timeout, &store);
                 // Release the slot before sending FIN so a client reconnecting on EOF
                 // immediately sees the freed capacity even before this thread is reaped.
-                drop(slot);
+                drop(guard);
                 let _ = socket.shutdown(Shutdown::Both);
                 result
             })?;
         Ok(Self {
-            socket: control,
-            thread,
+            shutdown_handle,
+            worker_thread,
         })
     }
 
     fn join(self) {
-        match self.thread.join() {
+        match self.worker_thread.join() {
             Ok(Ok(())) => {}
             Ok(Err(e)) if is_expected_disconnect(&e) => {}
             Ok(Err(e)) => eprintln!("connection: {e}"),
@@ -173,18 +179,18 @@ impl Worker {
     }
 }
 
-fn connection(socket: &TcpStream, timeout: Duration, store: &Store) -> io::Result<()> {
+fn connection(stream: &TcpStream, io_timeout: Duration, store: &Store) -> io::Result<()> {
     const CONNECTION_READ_BUFFER_BYTES: usize = 4 * 1024;
     let mut wire = BufReader::with_capacity(
         CONNECTION_READ_BUFFER_BYTES,
-        Socket {
-            socket,
+        DeadlineStream {
+            stream,
             deadline: Instant::now(),
         },
     );
     let mut set_waiter = SetWaiter::new();
     while !store.is_stopping() {
-        wire.get_mut().reset(timeout)?;
+        wire.get_mut().reset(io_timeout)?;
         let mut decoder = store.decoder();
         let (reply, close) = loop {
             if store.is_stopping() {
@@ -231,7 +237,7 @@ fn connection(socket: &TcpStream, timeout: Duration, store: &Store) -> io::Resul
             }
         };
         let socket = wire.get_mut();
-        socket.reset(timeout)?;
+        socket.reset(io_timeout)?;
         reply.write_to(socket)?;
         if close {
             break;
@@ -240,22 +246,22 @@ fn connection(socket: &TcpStream, timeout: Duration, store: &Store) -> io::Resul
     Ok(())
 }
 
-struct ReplyChannel(mpsc::SyncSender<(Self, Result<(), WriteError>)>);
+struct ReplySender(mpsc::SyncSender<(Self, Result<(), WriteError>)>);
 
 /// Reuses one bounded reply channel across sequential SETs on a connection.
 /// While a SET is in flight, the callback holds the only sender, so a writer
-/// panic still disconnects `rx` instead of deadlocking.
+/// panic still disconnects `reply_rx` instead of deadlocking.
 struct SetWaiter {
-    tx: Option<ReplyChannel>,
-    rx: mpsc::Receiver<(ReplyChannel, Result<(), WriteError>)>,
+    reply_tx: Option<ReplySender>,
+    reply_rx: mpsc::Receiver<(ReplySender, Result<(), WriteError>)>,
 }
 
 impl SetWaiter {
     fn new() -> Self {
         let (tx, rx) = mpsc::sync_channel(1);
         Self {
-            tx: Some(ReplyChannel(tx)),
-            rx,
+            reply_tx: Some(ReplySender(tx)),
+            reply_rx: rx,
         }
     }
 
@@ -266,34 +272,34 @@ impl SetWaiter {
         value: Value,
         reservation: Reservation,
     ) -> Result<(), WriteError> {
-        let tx = match self.tx.take() {
-            Some(tx) => tx,
+        let sender = match self.reply_tx.take() {
+            Some(sender) => sender,
             None => {
                 let (tx, rx) = mpsc::sync_channel(1);
-                self.rx = rx;
-                ReplyChannel(tx)
+                self.reply_rx = rx;
+                ReplySender(tx)
             }
         };
-        store.try_set(key, value, reservation, move |result| {
-            let next = ReplyChannel(tx.0.clone());
-            let _ = tx.0.send((next, result));
+        store.try_set(key, value, reservation, move |outcome| {
+            let next = ReplySender(sender.0.clone());
+            let _ = sender.0.send((next, outcome));
         })?;
-        match self.rx.recv() {
-            Ok((tx, result)) => {
-                self.tx = Some(tx);
-                result
+        match self.reply_rx.recv() {
+            Ok((sender, outcome)) => {
+                self.reply_tx = Some(sender);
+                outcome
             }
             Err(_) => Err(WriteError::OutcomeUnknown),
         }
     }
 }
 
-struct Socket<'a> {
-    socket: &'a TcpStream,
+struct DeadlineStream<'a> {
+    stream: &'a TcpStream,
     deadline: Instant,
 }
 
-impl Socket<'_> {
+impl DeadlineStream<'_> {
     fn reset(&mut self, timeout: Duration) -> io::Result<()> {
         self.deadline = Instant::now()
             .checked_add(timeout)
@@ -309,22 +315,22 @@ impl Socket<'_> {
     }
 }
 
-impl Read for Socket<'_> {
+impl Read for DeadlineStream<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.time_left()?))?;
-        self.socket.read(bytes)
+        self.stream.set_read_timeout(Some(self.time_left()?))?;
+        self.stream.read(bytes)
     }
 }
-impl Write for Socket<'_> {
+impl Write for DeadlineStream<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.time_left()?))?;
-        self.socket.write(bytes)
+        self.stream.set_write_timeout(Some(self.time_left()?))?;
+        self.stream.write(bytes)
     }
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.time_left()?))?;
-        self.socket.write_vectored(bufs)
+        self.stream.set_write_timeout(Some(self.time_left()?))?;
+        self.stream.write_vectored(bufs)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.socket.flush()
+        self.stream.flush()
     }
 }

@@ -36,7 +36,7 @@ impl Decoder {
         Self {
             reservation,
             limits,
-            frame: FrameReader::new(true, limits.request),
+            frame: FrameReader::for_request(limits.max_request_bytes),
         }
     }
 
@@ -61,7 +61,7 @@ impl Decoder {
     }
 
     fn finish_frame(&mut self) -> Result<Command, DecodeError> {
-        let frame = std::mem::replace(&mut self.frame, FrameReader::new(true, 0));
+        let frame = std::mem::replace(&mut self.frame, FrameReader::for_request(0));
         let request = frame.into_request().map_err(|_| DecodeError {
             reason: Rejection::InvalidRequest,
             close: false,
@@ -71,7 +71,8 @@ impl Decoder {
                 key: Key::new(key)?,
             }),
             OwnedRequest::Set(key, value)
-                if key.len() <= self.limits.key && value.len() <= self.limits.value =>
+                if key.len() <= self.limits.max_key_bytes
+                    && value.len() <= self.limits.max_value_bytes =>
             {
                 self.reservation.shrink_to(key.len() + value.len());
                 Ok(Command::Set {

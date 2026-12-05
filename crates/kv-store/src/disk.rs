@@ -10,9 +10,9 @@ const LOCK_NAME: &str = "LOCK";
 
 pub(crate) struct Directory {
     path: PathBuf,
-    handle: File,
-    _lock: File,
-    new_lock: bool,
+    dir_handle: File,
+    _lock_file: File,
+    created_lock: bool,
 }
 
 impl Directory {
@@ -35,7 +35,7 @@ impl Directory {
     }
 
     pub(crate) fn lock(path: PathBuf) -> io::Result<Self> {
-        let handle = File::open(&path)?;
+        let dir_handle = File::open(&path)?;
         let lock_path = path.join(LOCK_NAME);
         match fs::symlink_metadata(&lock_path) {
             Ok(meta) if !meta.is_file() => {
@@ -44,7 +44,7 @@ impl Directory {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let (lock, new_lock) = match OpenOptions::new()
+        let (lock_file, created_lock) = match OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
@@ -57,13 +57,14 @@ impl Directory {
             ),
             Err(e) => return Err(e),
         };
-        lock.try_lock()
+        lock_file
+            .try_lock()
             .map_err(|e| io::Error::other(format!("cannot own data directory: {e}")))?;
         Ok(Self {
             path,
-            handle,
-            _lock: lock,
-            new_lock,
+            dir_handle,
+            _lock_file: lock_file,
+            created_lock,
         })
     }
 
@@ -71,14 +72,14 @@ impl Directory {
         &self,
         mut apply: impl FnMut(VerifiedRecord) -> io::Result<()>,
     ) -> io::Result<File> {
-        let path = self.path.join(LOG_NAME);
-        match fs::symlink_metadata(&path) {
+        let log_path = self.path.join(LOG_NAME);
+        match fs::symlink_metadata(&log_path) {
             Ok(meta) if !meta.is_file() => {
                 return Err(format::invalid("append.aof is not a regular file"));
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if !self.new_lock {
+                if !self.created_lock {
                     return Err(format::invalid("missing log in existing data directory"));
                 }
                 for entry in fs::read_dir(&self.path)? {
@@ -89,33 +90,34 @@ impl Directory {
                 let file = OpenOptions::new()
                     .append(true)
                     .create_new(true)
-                    .open(path)?;
+                    .open(log_path)?;
                 file.sync_all()?;
-                self.handle.sync_all()?;
+                self.dir_handle.sync_all()?;
                 return Ok(file);
             }
             Err(e) => return Err(e),
         }
         const RECOVERY_READ_BUFFER_BYTES: usize = 64 * 1024;
-        let mut input = BufReader::with_capacity(RECOVERY_READ_BUFFER_BYTES, File::open(&path)?);
-        let len = input.get_ref().metadata()?.len();
-        let mut position = 0;
-        while position < len {
-            match format::read_record(&mut input, len - position)? {
+        let mut input =
+            BufReader::with_capacity(RECOVERY_READ_BUFFER_BYTES, File::open(&log_path)?);
+        let file_len = input.get_ref().metadata()?.len();
+        let mut valid_offset = 0;
+        while valid_offset < file_len {
+            match format::read_record(&mut input, file_len - valid_offset)? {
                 Record::ShortTail => break,
                 Record::Verified(record) => {
-                    position += record.encoded_len() as u64;
+                    valid_offset += record.encoded_bytes as u64;
                     apply(record)?;
                 }
             }
         }
-        let file = OpenOptions::new().append(true).open(path)?;
-        if position != len {
-            file.set_len(position)?;
+        let file = OpenOptions::new().append(true).open(log_path)?;
+        if valid_offset != file_len {
+            file.set_len(valid_offset)?;
         }
         // Complete records replayed from the OS cache may still be unsynced.
         file.sync_all()?;
-        self.handle.sync_all()?;
+        self.dir_handle.sync_all()?;
         Ok(file)
     }
 }

@@ -22,14 +22,16 @@ use std::{
 /// Owns a recovered store, its directory lock, and its single writer.
 pub struct Engine {
     store: Store,
-    worker: Option<JoinHandle<()>>,
-    _dir: Directory,
+    writer_thread: Option<JoinHandle<()>>,
+    _directory_lock: Directory,
 }
 
 /// A handle used by connection workers. Cloning does not create a new write
 /// queue or make shutdown wait for the handle to be dropped.
 #[derive(Clone)]
-pub struct Store(Arc<Core>);
+pub struct Store {
+    core: Arc<Core>,
+}
 
 pub(crate) struct StopSignal {
     stopped: AtomicBool,
@@ -75,19 +77,19 @@ pub(crate) struct Shared {
     pub(crate) config: Config,
     pub(crate) tenant: Tenant,
     pub(crate) stop: StopSignal,
-    pub(crate) disabled: AtomicBool,
+    pub(crate) writes_disabled: AtomicBool,
 }
 
 struct Core {
     shared: Arc<Shared>,
     budget: Arc<Budget>,
-    admission: Mutex<Option<SyncSender<QueuedSet>>>,
+    write_queue: Mutex<Option<SyncSender<QueuedSet>>>,
 }
 
 /// Holds the response's byte charge and an immutable value, without a map lock.
 pub struct ReadLease {
     value: SharedValue,
-    _reservation: Reservation,
+    _budget_reservation: Reservation,
 }
 
 impl ReadLease {
@@ -100,21 +102,23 @@ impl Engine {
     pub fn start(config: Config) -> io::Result<Self> {
         config.validate()?;
         let data = Directory::prepare_path(&config.data_dir)?;
-        let dir = Directory::lock(data)?;
-        let budget = Arc::new(Budget::new(config.inflight));
-        let (shared, writer) = Writer::recover(&dir, config)?;
-        let (tx, rx) = mpsc::sync_channel(shared.config.queue);
-        let worker = thread::Builder::new()
+        let directory_lock = Directory::lock(data)?;
+        let budget = Arc::new(Budget::new(config.inflight_bytes));
+        let (shared, writer) = Writer::recover(&directory_lock, config)?;
+        let (tx, rx) = mpsc::sync_channel(shared.config.queue_capacity);
+        let writer_thread = thread::Builder::new()
             .name("kv-writer".into())
             .spawn(move || writer.run(rx))?;
         Ok(Self {
-            store: Store(Arc::new(Core {
-                shared,
-                budget,
-                admission: Mutex::new(Some(tx)),
-            })),
-            worker: Some(worker),
-            _dir: dir,
+            store: Store {
+                core: Arc::new(Core {
+                    shared,
+                    budget,
+                    write_queue: Mutex::new(Some(tx)),
+                }),
+            },
+            writer_thread: Some(writer_thread),
+            _directory_lock: directory_lock,
         })
     }
 
@@ -129,8 +133,8 @@ impl Engine {
 
     fn join(&mut self) -> io::Result<()> {
         self.store.stop_admission();
-        self.worker.take().map_or(Ok(()), |worker| {
-            worker
+        self.writer_thread.take().map_or(Ok(()), |writer| {
+            writer
                 .join()
                 .map_err(|_| io::Error::other("writer panicked"))
         })
@@ -147,11 +151,11 @@ impl Drop for Engine {
 
 impl Store {
     pub fn reserve(&self) -> Reservation {
-        Reservation::new(Arc::clone(&self.0.budget))
+        Reservation::new(Arc::clone(&self.core.budget))
     }
 
     pub fn decoder(&self) -> Decoder {
-        Decoder::new(self.reserve(), self.0.shared.config.wire_limits())
+        Decoder::new(self.reserve(), self.core.shared.config.wire_limits())
     }
 
     pub fn get(&self, key: &Key) -> Result<Option<ReadLease>, ReadError> {
@@ -160,13 +164,13 @@ impl Store {
         }
         let mut reservation = self.reserve();
         Ok(self
-            .0
+            .core
             .shared
             .tenant
             .get(key, &mut reservation)?
             .map(|value| ReadLease {
                 value,
-                _reservation: reservation,
+                _budget_reservation: reservation,
             }))
     }
 
@@ -180,52 +184,56 @@ impl Store {
         reservation: Reservation,
         completed: impl FnOnce(Result<(), WriteError>) + Send + 'static,
     ) -> Result<(), Rejection> {
-        let config = &self.0.shared.config;
-        if key.as_bytes().len() > config.key
-            || value.as_bytes().len() > config.value
-            || format::record_len(&key, &value) > config.batch
+        let config = &self.core.shared.config;
+        if key.as_bytes().len() > config.max_key_bytes
+            || value.as_bytes().len() > config.max_value_bytes
+            || format::record_len(&key, &value) > config.batch_bytes
         {
             return Err(Rejection::TooLarge);
         }
         if !reservation.covers(
-            &self.0.budget,
+            &self.core.budget,
             key.as_bytes().len() + value.as_bytes().len(),
         ) {
             return Err(Rejection::Busy);
         }
-        let job = QueuedSet {
+        let queued = QueuedSet {
             key,
             value,
             reservation,
-            result: Box::new(completed),
+            on_complete: Box::new(completed),
         };
-        let gate = self
-            .0
-            .admission
+        let queue_guard = self
+            .core
+            .write_queue
             .lock()
             .map_err(|_| Rejection::WritesUnavailable)?;
-        if self.is_stopping() || self.0.shared.disabled.load(Acquire) {
+        if self.is_stopping() || self.core.shared.writes_disabled.load(Acquire) {
             return Err(Rejection::WritesUnavailable);
         }
-        let tx = gate.as_ref().ok_or(Rejection::WritesUnavailable)?;
-        tx.try_send(job).map_err(|error| match error {
+        let sender = queue_guard.as_ref().ok_or(Rejection::WritesUnavailable)?;
+        sender.try_send(queued).map_err(|error| match error {
             TrySendError::Full(_) => Rejection::Busy,
             TrySendError::Disconnected(_) => Rejection::WritesUnavailable,
         })
     }
 
     pub fn is_stopping(&self) -> bool {
-        self.0.shared.stop.is_stopped()
+        self.core.shared.stop.is_stopped()
     }
 
     pub fn on_stop(&self, callback: impl FnOnce() + Send + 'static) {
-        self.0.shared.stop.on_stop(callback);
+        self.core.shared.stop.on_stop(callback);
     }
 
     pub fn stop_admission(&self) {
-        let mut gate = self.0.admission.lock().unwrap_or_else(|e| e.into_inner());
-        gate.take();
-        drop(gate);
-        self.0.shared.stop.trigger();
+        let mut queue_guard = self
+            .core
+            .write_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        queue_guard.take();
+        drop(queue_guard);
+        self.core.shared.stop.trigger();
     }
 }

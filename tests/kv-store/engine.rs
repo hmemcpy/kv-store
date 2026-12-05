@@ -55,7 +55,7 @@ fn config(path: &Path, extra: &[&str]) -> Result<Config> {
 #[test]
 fn invalid_library_config_does_not_create_storage() -> Result<()> {
     let mut oversized_key = Config::new(PathBuf::new());
-    oversized_key.key = 1_048_577;
+    oversized_key.max_key_bytes = 1_048_577;
     let mut non_loopback = Config::new(PathBuf::new());
     non_loopback.bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 

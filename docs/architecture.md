@@ -76,19 +76,19 @@ Key domain types ([`crates/kv-store/src/lib.rs`](../crates/kv-store/src/lib.rs))
 // Shared between Store (readers) and the single Writer thread (engine.rs)
 pub(crate) struct Shared {
     pub(crate) config: Config,
-    pub(crate) tenant: Tenant,       // RwLock<HashMap<Key, Arc<Value>>>
-    pub(crate) stop: StopSignal,     // AtomicBool + direct wakeup callback
-    pub(crate) disabled: AtomicBool, // fail-closed flag after disk error
+    pub(crate) tenant: Tenant,            // RwLock<HashMap<Key, Arc<Value>>>
+    pub(crate) stop: StopSignal,          // AtomicBool + direct wakeup callback
+    pub(crate) writes_disabled: AtomicBool, // fail-closed flag after disk error
 }
 
 // Holds a charge against the shared in-flight byte budget until dropped (budget.rs)
 pub struct Reservation {
     budget: Arc<Budget>,
-    bytes: u64,
+    reserved_bytes: u64,
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Relaxed);
+        self.budget.reserved_bytes.fetch_sub(self.reserved_bytes, Relaxed);
     }
 }
 ```
@@ -121,22 +121,22 @@ For `SET greeting "hello"`:
 
 ```rust
 // Core ordering in Writer::process (writer.rs)
-let result = self.append().and_then(|()| {
+let outcome = self.append().and_then(|()| {
     self.sync_log().map_err(|()| WriteError::OutcomeUnknown)?;
     if !self.publish() {
         return Err(WriteError::OutcomeUnknown);
     }
-    self.tenant_logical = plan.tenant_logical;
-    self.node_logical = plan.node_logical;
+    self.tenant_live_bytes = plan.tenant_live_bytes;
+    self.node_live_bytes = plan.node_live_bytes;
     Ok(())
 });
 // On error, release keys/values/reservations before notifying callers
-for WriteJob { key, value, reservation, on_complete } in self.writes.drain(..) {
+for WriteJob { key, value, reservation, on_complete } in self.ready_writes.drain(..) {
     drop((key, value, reservation));
-    self.replies.push(on_complete);
+    self.pending_callbacks.push(on_complete);
 }
-for tx in self.replies.drain(..) {
-    receipt(tx, result);
+for on_complete in self.pending_callbacks.drain(..) {
+    notify_caller(on_complete, outcome);
 }
 ```
 
@@ -168,8 +168,8 @@ No—waiting for a `SET` to finish before handling the next command on that conn
 ```rust
 // Tenant::get (map.rs) — no value copy under the read lock
 pub(crate) fn get(&self, key: &Key, reservation: &mut Reservation) -> Result<Option<SharedValue>, ReadError> {
-    let index = self.index.read().map_err(|_| ReadError::Unavailable)?;
-    let Some(value) = index.get(key.as_bytes()) else { return Ok(None); };
+    let entries = self.entries.read().map_err(|_| ReadError::Unavailable)?;
+    let Some(value) = entries.get(key.as_bytes()) else { return Ok(None); };
     reservation.add(value.as_bytes().len()).map_err(|_| ReadError::Busy)?;
     Ok(Some(value.clone()))
 }
@@ -269,7 +269,7 @@ There is no separate committed-length manifest. Whole-record deletion, reorderin
 
 - **Config separation:** [`Config`](../crates/kv-store/src/config.rs) is a plain struct (`Config::new(data_dir)`) validated by `Config::validate()`; CLI parsing uses a private `clap` wrapper (`Config::parse`). Invalid options exit with status 2 before touching storage; fatal startup/runtime errors exit with status 1.
 - **Readiness & shutdown:** After recovery and durable initialization, the server prints `LISTENING IP:PORT` to stdout. Sending `shutdown` on stdin stops admission, wakes the blocking listener directly via `StopSignal` (no polling loop), shuts down idle connection reads, drains accepted writes, and exits with status 0. Closing stdin alone leaves the server running; `SIGINT`/`SIGTERM` terminate without draining.
-- **Connection cleanup:** Each blocking worker tracks an `ActiveSlot` counter and calls `socket.shutdown(Shutdown::Both)` on exit, so clients see immediate EOF and freed connection slots without waiting for the accept loop to reap finished threads.
+- **Connection cleanup:** Each blocking worker tracks an `ActiveConnectionGuard` counter and calls `socket.shutdown(Shutdown::Both)` on exit, so clients see immediate EOF and freed connection slots without waiting for the accept loop to reap finished threads.
 
 ### Q&A: limits and transports
 
@@ -277,7 +277,7 @@ There is no separate committed-length manifest. Whole-record deletion, reorderin
 A small queue can still hold huge values: with 112 large-value clients, count-only admission held ~112 MiB while the 64 MiB byte budget capped reservations at ~63 MiB ([admission comparison][core-study]).
 
 **What are the internal buffer sizes?**
-A 4 KiB `BufReader` per connection, a 64 KiB `BufReader` for log recovery, and a reusable `Writer::append_buf` trimmed back to 64 KiB after large batches. Both the listener and the writer block when idle with no polling timers.
+A 4 KiB `BufReader` per connection, a 64 KiB `BufReader` for log recovery, and a reusable `Writer::append_buffer` trimmed back to 64 KiB after large batches. Both the listener and the writer block when idle with no polling timers.
 
 <details>
 <summary>Optional Tokio transport (`crates/tokio-server`)</summary>
