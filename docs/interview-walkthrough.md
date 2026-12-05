@@ -32,7 +32,7 @@ One client sent `SET pipe:a p1`, `SET pipe:a p2`, and `GET pipe:a` in one socket
 
 > The client sends both SETs at once. The server still waits for the first SET before it takes the second. Then the GET sees the second value. The trace shows the append, the sync, and then OK. The map update sits between sync and OK in the code.
 
-Use [the original trace][trace] and [`Writer::process`][writer-order]. The separate run of three pipelined GETs took 34 µs from the first reply send to the last. Those are server-side timestamps. Client round-trip times are listed separately in the trace.
+Use [the original trace][trace] and [`Writer::process`](../crates/kv-store/src/writer.rs). The separate run of three pipelined GETs took 34 µs from the first reply send to the last. Those are server-side timestamps. Client round-trip times are listed separately in the trace.
 
 ## 8–10 minutes · Follow a GET
 
@@ -40,7 +40,7 @@ Use [the original trace][trace] and [`Writer::process`][writer-order]. The separ
 >
 > The lookup took about a quarter of a microsecond in cache. At low load the whole round trip took about 37 microseconds. That gap is why I looked at the socket path before replacing the hash table.
 
-Show [`Tenant::get`][map-get] and [`ReadLease`][read-lease]. If asked about scaling, the lookup benchmark reached 32.4 million lookups/s on eight threads without the shared lock and byte counter, and 1.9 million with both. The end-to-end server topped out at about one million GETs/s on that four-core VM with the generator on the same cores. Those tests measure different things. [Read path measurements][throughput] · [End-to-end results][e2e].
+Show [`Tenant::get`](../crates/kv-store/src/map.rs) and [`ReadLease`](../crates/kv-store/src/engine.rs). If asked about scaling, the lookup benchmark reached 32.4 million lookups/s on eight threads without the shared lock and byte counter, and 1.9 million with both. The end-to-end server topped out at about one million GETs/s on that four-core VM with the generator on the same cores. Those tests measure different things. [Read path measurements][throughput] · [End-to-end results][e2e].
 
 ## 10–12 minutes · What happens when something breaks
 
@@ -48,7 +48,7 @@ Show [`Tenant::get`][map-get] and [`ReadLease`][read-lease]. If asked about scal
 >
 > A failed append or sync leaves the write's outcome unknown. Later writes are refused. GET can still see the last values that made it into the map. A dropped connection also leaves the client unsure about a SET whose reply it missed. The console keeps the prompt open and connects again for the next command I enter.
 
-Show [the two error cases][write-errors] and [recovery][recovery]. The test suite checks what the process does, including one injected sync failure. The model explores which bytes might survive under its assumptions. Physical power loss is a separate test. [Validation coverage](validation.md).
+Show [the error types](../crates/kv-store/src/lib.rs) and [recovery](../crates/kv-store/src/disk.rs). The test suite checks what the process does, including one injected sync failure. The model explores which bytes might survive under its assumptions. Physical power loss is a separate test. [Validation coverage](validation.md).
 
 ## 12–14 minutes · Demo
 
@@ -104,9 +104,17 @@ kv> GET missing
 
 ### Performance and limits
 
+**Why a direct RESP2 codec and buffered slice reader?**
+
+“The wire format only has two commands and three reply shapes, so direct encode and decode methods take a few dozen lines with no extra dependencies; an earlier Serde codec added hundreds of lines of trait plumbing without being generic. Both servers and the client feed slices straight from `BufReader` into `FrameReader::feed`, which stops at frame boundaries so pipelined commands stay intact, reads each bulk payload directly into its own buffer without double-buffering, and writes `GET` values back with vectored I/O instead of copying into a reply buffer.”
+
 **Why a separate writer and a bounded queue?**
 
-“If a single loop waited for disk, all reads would wait too. A separate writer also lets several waiting SETs share one sync. There are two limits. The queue caps waiting SETs at 128 by default, and the 64 MiB budget covers temporary data across writes and reads. Counting requests alone can still hold a lot of big values.”
+“If a single loop waited for disk, all reads would wait too. A separate writer also lets several waiting SETs share one sync, using a reusable append buffer and moving published keys and values straight into the map. Each blocking connection reuses one completion channel across sequential SETs. There are two limits: the queue caps waiting SETs at 128 by default, and the 64 MiB budget covers active request frames, queued writes, and retained read leases. Counting requests alone can still hold a lot of big values.”
+
+**How do reads and shutdown interact?**
+
+“If append or sync fails, writes stay disabled while GET keeps reading the last published map. On orderly shutdown, both servers wake their blocking accept loops directly instead of polling on a timer, close idle connections, and drain accepted writes. `Store::get` returns a separate `ReadError` so a read racing with shutdown closes cleanly instead of reporting `WRITES_UNAVAILABLE`.”
 
 **Why a hash table? What happens when it grows?**
 
@@ -144,18 +152,18 @@ kv> GET missing
 
 ## Code to have open
 
-These links pin the server code used in the walkthrough. The relative links go to the current source.
+These relative links go to the current source.
 
 | What to show | Where |
 | --- | --- |
-| Byte keys and values, commands, and write errors | [Types and error enums][write-errors] |
+| Byte keys and values, commands, read errors, and write errors | [Types and error enums](../crates/kv-store/src/lib.rs) |
 | A queued write's key, value, memory reservation, and callback | [`QueuedSet` and `WriteJob`](../crates/kv-store/src/writer.rs) |
-| Where the writer takes work that is already waiting | [`Batch::drain`][writer-batch] |
-| Append, sync, update the map, and call back | [`Writer::process`][writer-order] |
-| Find the value and release the read lock | [`Tenant::get`][map-get] and [`ReadLease`][read-lease] |
+| Batch draining, reusable append buffer, sync, and publication | [Writer](../crates/kv-store/src/writer.rs) |
+| Find the value and release the read lock | [`Tenant::get`](../crates/kv-store/src/map.rs) and [`ReadLease`](../crates/kv-store/src/engine.rs) |
 | Free a temporary memory charge | [`Reservation`](../crates/kv-store/src/budget.rs) |
-| The engine and the handle given to each connection | [`Engine` and `Store`](../crates/kv-store/src/engine.rs) |
-| Write and read the two record checksums | [Record format](../crates/kv-store/src/format.rs) and [recovery][recovery] |
+| Vectored value replies and static status slices | [Wire decoder and replies](../crates/kv-store/src/wire.rs) |
+| The engine, stop signal, and handle given to each connection | [`Engine` and `Store`](../crates/kv-store/src/engine.rs) |
+| Write and read the two record checksums | [Record format](../crates/kv-store/src/format.rs) and [recovery](../crates/kv-store/src/disk.rs) |
 | The two request shapes and three reply shapes | [Direct RESP2 codec](../crates/protocol/src/lib.rs) and [frame reader](../crates/protocol/src/framing.rs) |
 | The prompt after losing a connection | [`kv-cli` console](../crates/client/src/console.rs) |
 
@@ -182,9 +190,3 @@ Describe the parts you actually used it for and what you checked yourself. Pick 
 [e2e]: https://github.com/hmemcpy/kv-store/blob/539ea658af2f9fb808ae28c5128cb13e0b2a90a7/docs/results/throughput-exploration/results/e2e-kv-server.txt
 [trace]: https://github.com/hmemcpy/kv-store/blob/539ea658af2f9fb808ae28c5128cb13e0b2a90a7/docs/results/throughput-exploration/results/trace-pipeline.txt
 [pipeline]: https://github.com/hmemcpy/kv-store/blob/539ea658af2f9fb808ae28c5128cb13e0b2a90a7/docs/results/throughput-exploration/results/pipelined-sets-servers.txt
-[write-errors]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/lib.rs#L28-L53
-[writer-batch]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/writer.rs#L37-L72
-[writer-order]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/writer.rs#L208-L220
-[map-get]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/map.rs#L53-L67
-[read-lease]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/engine.rs#L41-L58
-[recovery]: https://github.com/hmemcpy/kv-store/blob/0b1f1a885a12d55843e0b11e244032160643bce8/crates/kv-store/src/disk.rs#L68-L119
