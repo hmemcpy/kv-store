@@ -1,7 +1,7 @@
 use crate::{
     Config, Key, Rejection, Reservation, SharedValue, TenantId, Value, WriteError,
     disk::Directory,
-    engine::StopSignal,
+    engine::{Shared, StopSignal},
     format::{self, VerifiedRecord},
     map::{Recovered, Tenant},
 };
@@ -80,11 +80,7 @@ struct WriteJob {
 }
 
 pub(crate) struct Writer {
-    _dir: Arc<Directory>,
-    config: Arc<Config>,
-    stop: Arc<StopSignal>,
-    disabled: Arc<AtomicBool>,
-    tenant: Arc<Tenant>,
+    shared: Arc<Shared>,
     tenant_logical: usize,
     node_logical: usize,
     log: File,
@@ -94,12 +90,7 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn recover(
-        dir: Arc<Directory>,
-        config: Arc<Config>,
-        stop: Arc<StopSignal>,
-        disabled: Arc<AtomicBool>,
-    ) -> io::Result<Self> {
+    pub(crate) fn recover(dir: &Directory, config: Config) -> io::Result<(Arc<Shared>, Self)> {
         let mut configured = Recovered::default();
         // Track non-configured tenants only long enough to count their live bytes toward node_quota.
         let mut other_keys = HashMap::<(TenantId, Key), usize>::new();
@@ -138,23 +129,22 @@ impl Writer {
             .checked_add(other_logical)
             .ok_or_else(|| format::invalid("node quota accounting overflow"))?;
         let tenant = Tenant::new(config.tenant, configured.values);
-        Ok(Self {
-            _dir: dir,
+        let shared = Arc::new(Shared {
             config,
-            stop,
-            disabled,
             tenant,
+            stop: StopSignal::new(),
+            disabled: AtomicBool::new(false),
+        });
+        let writer = Self {
+            shared: Arc::clone(&shared),
             tenant_logical,
             node_logical,
             log,
             append_buf: Vec::new(),
             writes: Vec::new(),
             replies: Vec::new(),
-        })
-    }
-
-    pub(crate) fn tenant(&self) -> Arc<Tenant> {
-        Arc::clone(&self.tenant)
+        };
+        Ok((shared, writer))
     }
 
     pub(crate) fn run(mut self, rx: Receiver<QueuedSet>) {
@@ -167,7 +157,7 @@ impl Writer {
                     Err(_) => break,
                 },
             };
-            let batch = Batch::drain(first, &rx, &mut pending, &self.config);
+            let batch = Batch::drain(first, &rx, &mut pending, &self.shared.config);
             self.process(batch);
         }
     }
@@ -178,18 +168,18 @@ impl Writer {
     }
 
     fn fail_closed(&self, phase: &str, error: &io::Error) {
-        self.disabled.store(true, Release);
+        self.shared.disabled.store(true, Release);
         eprintln!("writes disabled ({phase}): {error}");
     }
 
     fn integrity_failure(&self, phase: &str) {
         self.fail_closed(phase, &io::Error::other("tenant map poisoned"));
-        self.stop.trigger();
+        self.shared.stop.trigger();
     }
 
     fn process(&mut self, batch: Batch) {
-        debug_assert!(batch.bytes <= self.config.batch);
-        if self.disabled.load(Acquire) {
+        debug_assert!(batch.bytes <= self.shared.config.batch);
+        if self.shared.disabled.load(Acquire) {
             for job in batch.into_sets() {
                 Self::reject_set(job, Rejection::WritesUnavailable);
             }
@@ -255,7 +245,7 @@ impl Writer {
     fn plan(&self, batch: &Batch) -> Result<Plan, ()> {
         let mut plan = self.evaluate_batch(batch, true)?;
         if plan.new_keys != 0
-            && let Err(reason) = self.tenant.reserve(plan.new_keys)
+            && let Err(reason) = self.shared.tenant.reserve(plan.new_keys)
         {
             if reason == Rejection::WritesUnavailable {
                 self.integrity_failure("reserving map capacity");
@@ -272,7 +262,7 @@ impl Writer {
         let mut node_logical = self.node_logical;
         let mut prior = (!batch.rest.is_empty()).then(HashMap::<&[u8], usize>::new);
         let mut new_keys = 0;
-        let decisions = self.tenant.look(|index| {
+        let decisions = self.shared.tenant.look(|index| {
             batch
                 .iter()
                 .map(|job| {
@@ -291,10 +281,14 @@ impl Writer {
                         tenant_logical,
                         old_bytes,
                         new_delta,
-                        self.config.tenant_quota,
+                        self.shared.config.tenant_quota,
                     )?;
-                    let node_next =
-                        quota(node_logical, old_bytes, new_delta, self.config.node_quota)?;
+                    let node_next = quota(
+                        node_logical,
+                        old_bytes,
+                        new_delta,
+                        self.shared.config.node_quota,
+                    )?;
                     if old.is_none() {
                         new_keys += 1;
                     }
@@ -320,7 +314,7 @@ impl Writer {
     }
 
     fn append(&mut self) -> Result<(), WriteError> {
-        let tenant = self.tenant.id;
+        let tenant = self.shared.tenant.id;
         let encoded_bytes: usize = self
             .writes
             .iter()
@@ -357,7 +351,7 @@ impl Writer {
     fn publish(&mut self) -> bool {
         let writes = &mut self.writes;
         let replies = &mut self.replies;
-        let result = self.tenant.write(|index| {
+        let result = self.shared.tenant.write(|index| {
             for WriteJob {
                 key,
                 value,

@@ -1,5 +1,6 @@
 use crate::{
     Config, Decoder, Key, ReadError, Rejection, Reservation, SharedValue, Value, WriteError,
+    budget::Budget,
     disk::Directory,
     format,
     map::Tenant,
@@ -10,7 +11,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{
-            AtomicBool, AtomicU64,
+            AtomicBool,
             Ordering::{Acquire, Release},
         },
         mpsc::{self, SyncSender, TrySendError},
@@ -18,17 +19,17 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-/// Owns a recovered store and its single writer independently of the TCP layer.
+/// Owns a recovered store, its directory lock, and its single writer.
 pub struct Engine {
     store: Store,
     worker: Option<JoinHandle<()>>,
-    _dir: Arc<Directory>,
+    _dir: Directory,
 }
 
 /// A handle used by connection workers. Cloning does not create a new write
 /// queue or make shutdown wait for the handle to be dropped.
 #[derive(Clone)]
-pub struct Store(Arc<Core>, Arc<Tenant>);
+pub struct Store(Arc<Core>);
 
 pub(crate) struct StopSignal {
     stopped: AtomicBool,
@@ -36,7 +37,7 @@ pub(crate) struct StopSignal {
 }
 
 impl StopSignal {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             stopped: AtomicBool::new(false),
             wake: Mutex::new(None),
@@ -69,11 +70,17 @@ impl StopSignal {
     }
 }
 
+/// State shared between readers (`Store`) and the single `Writer` thread.
+pub(crate) struct Shared {
+    pub(crate) config: Config,
+    pub(crate) tenant: Tenant,
+    pub(crate) stop: StopSignal,
+    pub(crate) disabled: AtomicBool,
+}
+
 struct Core {
-    config: Arc<Config>,
-    inflight: Arc<AtomicU64>,
-    stop: Arc<StopSignal>,
-    disabled: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    budget: Arc<Budget>,
     admission: Mutex<Option<SyncSender<QueuedSet>>>,
 }
 
@@ -93,32 +100,19 @@ impl Engine {
     pub fn start(config: Config) -> io::Result<Self> {
         config.validate()?;
         let data = Directory::prepare_path(&config.data_dir)?;
-        let stop = Arc::new(StopSignal::new());
-        let disabled = Arc::new(AtomicBool::new(false));
-        let dir = Arc::new(Directory::lock(data)?);
-        let config = Arc::new(config);
-        let writer = Writer::recover(
-            Arc::clone(&dir),
-            Arc::clone(&config),
-            Arc::clone(&stop),
-            Arc::clone(&disabled),
-        )?;
-        let tenant = writer.tenant();
-        let (tx, rx) = mpsc::sync_channel(config.queue);
+        let dir = Directory::lock(data)?;
+        let budget = Arc::new(Budget::new(config.inflight));
+        let (shared, writer) = Writer::recover(&dir, config)?;
+        let (tx, rx) = mpsc::sync_channel(shared.config.queue);
         let worker = thread::Builder::new()
             .name("kv-writer".into())
             .spawn(move || writer.run(rx))?;
         Ok(Self {
-            store: Store(
-                Arc::new(Core {
-                    config,
-                    inflight: Arc::new(AtomicU64::new(0)),
-                    stop,
-                    disabled,
-                    admission: Mutex::new(Some(tx)),
-                }),
-                tenant,
-            ),
+            store: Store(Arc::new(Core {
+                shared,
+                budget,
+                admission: Mutex::new(Some(tx)),
+            })),
             worker: Some(worker),
             _dir: dir,
         })
@@ -153,11 +147,11 @@ impl Drop for Engine {
 
 impl Store {
     pub fn reserve(&self) -> Reservation {
-        Reservation::new(Arc::clone(&self.0.inflight), self.0.config.inflight)
+        Reservation::new(Arc::clone(&self.0.budget))
     }
 
     pub fn decoder(&self) -> Decoder {
-        Decoder::new(self.reserve(), self.0.config.wire_limits())
+        Decoder::new(self.reserve(), self.0.shared.config.wire_limits())
     }
 
     pub fn get(&self, key: &Key) -> Result<Option<ReadLease>, ReadError> {
@@ -165,10 +159,15 @@ impl Store {
             return Err(ReadError::Unavailable);
         }
         let mut reservation = self.reserve();
-        Ok(self.1.get(key, &mut reservation)?.map(|value| ReadLease {
-            value,
-            _reservation: reservation,
-        }))
+        Ok(self
+            .0
+            .shared
+            .tenant
+            .get(key, &mut reservation)?
+            .map(|value| ReadLease {
+                value,
+                _reservation: reservation,
+            }))
     }
 
     /// Attempts admission without waiting for queue space. On `Ok(())`, the
@@ -181,14 +180,15 @@ impl Store {
         reservation: Reservation,
         completed: impl FnOnce(Result<(), WriteError>) + Send + 'static,
     ) -> Result<(), Rejection> {
-        if key.as_bytes().len() > self.0.config.key
-            || value.as_bytes().len() > self.0.config.value
-            || format::record_len(&key, &value) > self.0.config.batch
+        let config = &self.0.shared.config;
+        if key.as_bytes().len() > config.key
+            || value.as_bytes().len() > config.value
+            || format::record_len(&key, &value) > config.batch
         {
             return Err(Rejection::TooLarge);
         }
         if !reservation.covers(
-            &self.0.inflight,
+            &self.0.budget,
             key.as_bytes().len() + value.as_bytes().len(),
         ) {
             return Err(Rejection::Busy);
@@ -204,7 +204,7 @@ impl Store {
             .admission
             .lock()
             .map_err(|_| Rejection::WritesUnavailable)?;
-        if self.is_stopping() || self.0.disabled.load(Acquire) {
+        if self.is_stopping() || self.0.shared.disabled.load(Acquire) {
             return Err(Rejection::WritesUnavailable);
         }
         let tx = gate.as_ref().ok_or(Rejection::WritesUnavailable)?;
@@ -215,17 +215,17 @@ impl Store {
     }
 
     pub fn is_stopping(&self) -> bool {
-        self.0.stop.is_stopped()
+        self.0.shared.stop.is_stopped()
     }
 
     pub fn on_stop(&self, callback: impl FnOnce() + Send + 'static) {
-        self.0.stop.on_stop(callback);
+        self.0.shared.stop.on_stop(callback);
     }
 
     pub fn stop_admission(&self) {
         let mut gate = self.0.admission.lock().unwrap_or_else(|e| e.into_inner());
         gate.take();
         drop(gate);
-        self.0.stop.trigger();
+        self.0.shared.stop.trigger();
     }
 }

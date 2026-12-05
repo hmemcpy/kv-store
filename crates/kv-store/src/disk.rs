@@ -96,7 +96,8 @@ impl Directory {
             }
             Err(e) => return Err(e),
         }
-        let mut input = BufReader::new(File::open(&path)?);
+        const RECOVERY_READ_BUFFER_BYTES: usize = 64 * 1024;
+        let mut input = BufReader::with_capacity(RECOVERY_READ_BUFFER_BYTES, File::open(&path)?);
         let len = input.get_ref().metadata()?.len();
         let mut position = 0;
         while position < len {

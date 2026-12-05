@@ -43,11 +43,11 @@ pub(crate) struct Tenant {
 }
 
 impl Tenant {
-    pub(crate) fn new(id: TenantId, values: HashMap<Key, SharedValue>) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(id: TenantId, values: HashMap<Key, SharedValue>) -> Self {
+        Self {
             id,
             index: RwLock::new(values),
-        })
+        }
     }
 
     pub(crate) fn get(

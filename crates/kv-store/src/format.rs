@@ -46,29 +46,18 @@ fn crc_update(mut state: u32, bytes: &[u8]) -> u32 {
     state
 }
 
-fn crc(parts: &[&[u8]]) -> u32 {
-    let mut state = !0u32;
-    for part in parts {
-        state = crc_update(state, part);
-    }
-    !state
-}
-
 pub(crate) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn field<const N: usize>(bytes: &[u8], offset: usize) -> io::Result<[u8; N]> {
-    bytes
-        .get(offset..offset + N)
-        .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| invalid("short field"))
+fn le_u32(bytes: &[u8]) -> io::Result<u32> {
+    let array: [u8; 4] = bytes.try_into().map_err(|_| invalid("short field"))?;
+    Ok(u32::from_le_bytes(array))
 }
-fn u32_at(bytes: &[u8], offset: usize) -> io::Result<u32> {
-    Ok(u32::from_le_bytes(field(bytes, offset)?))
-}
-fn u64_at(bytes: &[u8], offset: usize) -> io::Result<u64> {
-    Ok(u64::from_le_bytes(field(bytes, offset)?))
+
+fn le_u64(bytes: &[u8]) -> io::Result<u64> {
+    let array: [u8; 8] = bytes.try_into().map_err(|_| invalid("short field"))?;
+    Ok(u64::from_le_bytes(array))
 }
 
 pub(crate) fn record_len(key: &Key, value: &Value) -> usize {
@@ -114,15 +103,15 @@ pub(crate) fn read_record(input: &mut impl Read, remaining: u64) -> io::Result<R
     if remaining < RECORD_HEADER as u64 {
         return Ok(Record::ShortTail);
     }
-    let mut buffer = [0; RECORD_HEADER];
-    let header = buffer.as_mut_slice();
-    input.read_exact(header)?;
-    if crc(&[&header[..LENGTH_HEADER]]) != u32_at(header, LENGTH_HEADER)? {
+    let mut header = [0; RECORD_HEADER];
+    input.read_exact(&mut header)?;
+    let header_state = crc_update(!0, &header[..LENGTH_HEADER]);
+    if !header_state != le_u32(&header[LENGTH_HEADER..])? {
         return Err(invalid("bad record header checksum"));
     }
-    let tenant = TenantId(u64_at(header, 0)?);
-    let kl = usize::try_from(u32_at(header, 8)?).map_err(io::Error::other)?;
-    let vl = usize::try_from(u32_at(header, 12)?).map_err(io::Error::other)?;
+    let tenant = TenantId(le_u64(&header[0..8])?);
+    let kl = usize::try_from(le_u32(&header[8..12])?).map_err(io::Error::other)?;
+    let vl = usize::try_from(le_u32(&header[12..16])?).map_err(io::Error::other)?;
     if kl > MAX_KEY || vl > MAX_VALUE {
         return Err(invalid("record lengths exceed format limits"));
     }
@@ -136,7 +125,11 @@ pub(crate) fn read_record(input: &mut impl Read, remaining: u64) -> io::Result<R
     input.read_exact(&mut value)?;
     let mut checksum = [0; CHECKSUM];
     input.read_exact(&mut checksum)?;
-    if crc(&[header, &key, &value]) != u32::from_le_bytes(checksum) {
+    let record_crc = !crc_update(
+        crc_update(crc_update(header_state, &header[LENGTH_HEADER..]), &key),
+        &value,
+    );
+    if record_crc != u32::from_le_bytes(checksum) {
         return Err(invalid("bad record checksum"));
     }
     Ok(Record::Verified(VerifiedRecord(
@@ -145,6 +138,24 @@ pub(crate) fn read_record(input: &mut impl Read, remaining: u64) -> io::Result<R
         Value::new(value).map_err(io::Error::other)?,
         encoded,
     )))
+}
+
+#[cfg(test)]
+fn crc(parts: &[&[u8]]) -> u32 {
+    let mut state = !0u32;
+    for part in parts {
+        state = crc_update(state, part);
+    }
+    !state
+}
+
+#[cfg(test)]
+fn u32_at(bytes: &[u8], offset: usize) -> io::Result<u32> {
+    le_u32(
+        bytes
+            .get(offset..offset + 4)
+            .ok_or_else(|| invalid("short field"))?,
+    )
 }
 
 #[cfg(test)]
