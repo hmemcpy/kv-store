@@ -259,13 +259,13 @@ pub fn inflight_limit(binary: &Path) -> Result<()> {
         first.set(b"c", b"12345678")?,
         Reply::Ok,
     )?;
-    let mut copy_limit = server.connect()?;
+    let mut budget_limit = server.connect()?;
     error(
-        "decoded copy also charged",
-        copy_limit.set(b"b", &[b'x'; 19])?,
+        "frame above in-flight budget",
+        budget_limit.set(b"b", &[b'x'; 39])?,
         "BUSY",
     )?;
-    closed(&mut copy_limit)?;
+    closed(&mut budget_limit)?;
     error(
         "reply value exceeds lowered budget",
         first.get(b"large")?,

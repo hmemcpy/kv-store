@@ -8,7 +8,7 @@
 //! After a send/read failure, discard this connection and explicitly reconnect.
 //! Bulk replies are limited to the server's 64 MiB hard value limit.
 
-use kv_protocol::{FrameReader, MAX_REPLY_BYTES, Request, Response};
+use kv_protocol::{FrameReader, MAX_REPLY_BYTES, OwnedResponse, Request};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -157,11 +157,10 @@ impl Client {
                 break;
             }
         }
-        match reader.decode_response().map_err(invalid)? {
-            Response::Ok => Ok(Reply::Ok),
-            Response::Value(None) => Ok(Reply::Bulk(None)),
-            Response::Value(Some(value)) => Ok(Reply::Bulk(Some(kv_protocol::copy_bytes(value)?))),
-            Response::Error(error) => Ok(Reply::Error(error.to_owned())),
+        match reader.into_response().map_err(invalid)? {
+            OwnedResponse::Ok => Ok(Reply::Ok),
+            OwnedResponse::Value(value) => Ok(Reply::Bulk(value)),
+            OwnedResponse::Error(error) => Ok(Reply::Error(error)),
         }
     }
 }

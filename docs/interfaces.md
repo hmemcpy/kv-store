@@ -17,7 +17,7 @@ Both servers use clap to parse options and generate help. Options accept `--max-
 
 Byte quotas count key plus value bytes. Fixed storage bounds are independent of configurable admission limits. [Defaults](storage-format.md#serving-limits-and-disk-space).
 
-Requests are flat arrays of bulk strings. The [RESP2 codec](../crates/protocol/src/lib.rs) caps headers at 64 bytes and arrays at eight arguments. The request-size limit includes the whole RESP message. The server counts incoming request bytes and their decoded copies against the in-flight budget, and counts retained read values while sending.
+Requests are flat arrays of bulk strings. The [RESP2 codec](../crates/protocol/src/lib.rs) caps headers at 64 bytes and arrays at eight arguments. The request-size limit includes the whole RESP message. The server counts incoming request bytes, queued SET payloads, and retained read values against the in-flight budget.
 
 Startup or fatal server errors exit with status 1. An append or sync error keeps the process running. Affected SETs return `OUTCOME_UNKNOWN`, later SETs return `WRITES_UNAVAILABLE`, and GET can still read the last published values. A subsequent successful shutdown exits with status 0.
 

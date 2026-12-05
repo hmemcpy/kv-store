@@ -18,10 +18,23 @@ pub enum Request<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum OwnedRequest {
+    Get(Vec<u8>),
+    Set(Vec<u8>, Vec<u8>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Response<'a> {
     Ok,
     Value(Option<&'a [u8]>),
     Error(&'a str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OwnedResponse {
+    Ok,
+    Value(Option<Vec<u8>>),
+    Error(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,14 +114,6 @@ impl Response<'_> {
         }
         Ok(out)
     }
-}
-
-pub fn copy_bytes(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(bytes.len())
-        .map_err(io::Error::other)?;
-    out.extend_from_slice(bytes);
-    Ok(out)
 }
 
 fn validate_error(text: &str) -> io::Result<()> {

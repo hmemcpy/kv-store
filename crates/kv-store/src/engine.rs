@@ -122,7 +122,7 @@ impl Store {
     }
 
     pub fn decoder(&self) -> Decoder {
-        Decoder::new(self.reserve(), self.reserve(), self.0.config.wire_limits())
+        Decoder::new(self.reserve(), self.0.config.wire_limits())
     }
 
     pub fn get(&self, key: &Key) -> Result<Option<ReadLease>, Rejection> {

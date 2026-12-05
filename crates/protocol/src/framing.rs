@@ -1,4 +1,23 @@
-use crate::{FrameError, MAX_ARGUMENTS, MAX_HEADER_BYTES, MAX_VALUE_BYTES, Request, Response};
+use crate::{
+    FrameError, MAX_ARGUMENTS, MAX_HEADER_BYTES, MAX_VALUE_BYTES, OwnedRequest, OwnedResponse,
+};
+
+#[derive(Clone, Copy)]
+enum FieldState {
+    Header,
+    Body { remaining: usize },
+    Trailer { seen: usize, bytes: [u8; 2] },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    None,
+    Array,
+    Simple,
+    Error,
+    Bulk,
+    Null,
+}
 
 /// Reads one bounded frame without consuming the next pipelined message.
 /// Requests are flat bulk-string arrays; replies are simple, error, or bulk strings.
@@ -7,12 +26,11 @@ pub struct FrameReader {
     limit: usize,
     header: [u8; MAX_HEADER_BYTES],
     header_len: usize,
-    bytes: Vec<u8>,
-    fields: [(usize, usize); MAX_ARGUMENTS],
-    field_count: usize,
-    read: usize,
-    remaining: usize,
-    body: bool,
+    total_bytes: usize,
+    kind: Kind,
+    fields: Vec<Vec<u8>>,
+    remaining_fields: usize,
+    state: FieldState,
     done: bool,
 }
 
@@ -23,18 +41,17 @@ impl FrameReader {
             limit,
             header: [0; MAX_HEADER_BYTES],
             header_len: 0,
-            bytes: Vec::new(),
-            fields: [(0, 0); MAX_ARGUMENTS],
-            field_count: 0,
-            read: 0,
-            remaining: 1,
-            body: false,
+            total_bytes: 0,
+            kind: Kind::None,
+            fields: Vec::new(),
+            remaining_fields: 1,
+            state: FieldState::Header,
             done: false,
         }
     }
 
     pub fn is_partial(&self) -> bool {
-        !self.done && (self.header_len != 0 || !self.bytes.is_empty())
+        !self.done && (self.header_len != 0 || self.total_bytes != 0)
     }
 
     /// Consumes bytes from `input` without reading past the end of this frame.
@@ -46,34 +63,59 @@ impl FrameReader {
     ) -> Result<(usize, bool), FrameError> {
         let mut consumed = 0;
         while !self.done && !input.is_empty() {
-            if self.body {
-                let need = self.bytes.len() - self.read;
-                let take = need.min(input.len());
-                self.bytes[self.read..self.read + take].copy_from_slice(&input[..take]);
-                self.read += take;
-                consumed += take;
-                input = &input[take..];
-                if self.read == self.bytes.len() {
-                    if !self.bytes.ends_with(b"\r\n") {
-                        return Err(FrameError::Invalid);
-                    }
-                    self.body = false;
-                    self.remaining -= 1;
-                    self.done = self.remaining == 0;
+            match self.state {
+                FieldState::Header => {
+                    let room = MAX_HEADER_BYTES - self.header_len;
+                    let max_take = room.min(input.len());
+                    let (take, has_lf) = match input[..max_take].iter().position(|&b| b == b'\n') {
+                        Some(pos) => (pos + 1, true),
+                        None => (max_take, false),
+                    };
+                    self.header[self.header_len..self.header_len + take]
+                        .copy_from_slice(&input[..take]);
+                    self.header_len += take;
+                    consumed += take;
+                    input = &input[take..];
+                    self.process_header(has_lf, &mut reserve)?;
                 }
-            } else {
-                let room = MAX_HEADER_BYTES - self.header_len;
-                let max_take = room.min(input.len());
-                let (take, has_lf) = match input[..max_take].iter().position(|&b| b == b'\n') {
-                    Some(pos) => (pos + 1, true),
-                    None => (max_take, false),
-                };
-                self.header[self.header_len..self.header_len + take]
-                    .copy_from_slice(&input[..take]);
-                self.header_len += take;
-                consumed += take;
-                input = &input[take..];
-                self.process_header(has_lf, &mut reserve)?;
+                FieldState::Body { mut remaining } => {
+                    let take = remaining.min(input.len());
+                    let Some(field) = self.fields.last_mut() else {
+                        return Err(FrameError::Invalid);
+                    };
+                    field.extend_from_slice(&input[..take]);
+                    consumed += take;
+                    input = &input[take..];
+                    remaining -= take;
+                    self.state = if remaining == 0 {
+                        FieldState::Trailer {
+                            seen: 0,
+                            bytes: [0; 2],
+                        }
+                    } else {
+                        FieldState::Body { remaining }
+                    };
+                }
+                FieldState::Trailer {
+                    mut seen,
+                    mut bytes,
+                } => {
+                    let take = (2 - seen).min(input.len());
+                    bytes[seen..seen + take].copy_from_slice(&input[..take]);
+                    seen += take;
+                    consumed += take;
+                    input = &input[take..];
+                    if seen == 2 {
+                        if &bytes != b"\r\n" {
+                            return Err(FrameError::Invalid);
+                        }
+                        self.remaining_fields -= 1;
+                        self.done = self.remaining_fields == 0;
+                        self.state = FieldState::Header;
+                    } else {
+                        self.state = FieldState::Trailer { seen, bytes };
+                    }
+                }
             }
         }
         Ok((consumed, self.done))
@@ -85,18 +127,18 @@ impl FrameReader {
         reserve: &mut impl FnMut(usize) -> Result<(), FrameError>,
     ) -> Result<(), FrameError> {
         let header = &self.header[..self.header_len];
-        if self.bytes.len() + 1 > self.limit {
+        if self.total_bytes + 1 > self.limit {
             return Err(FrameError::TooLarge);
         }
         let marker = header[0];
-        let array = self.request && self.bytes.is_empty();
+        let array = self.request && self.kind == Kind::None;
         if (array && marker != b'*')
             || (self.request && !array && marker != b'$')
             || (!self.request && !matches!(marker, b'+' | b'-' | b'$'))
         {
             return Err(FrameError::Invalid);
         }
-        if self.bytes.len() + header.len() > self.limit {
+        if self.total_bytes + header.len() > self.limit {
             return Err(FrameError::TooLarge);
         }
         if !has_lf {
@@ -137,74 +179,108 @@ impl FrameReader {
             .checked_add(body_len)
             .ok_or(FrameError::TooLarge)?;
         let total = self
-            .bytes
-            .len()
+            .total_bytes
             .checked_add(extra)
             .filter(|&n| n <= self.limit)
             .ok_or(FrameError::TooLarge)?;
         reserve(extra)?;
-        self.bytes
-            .try_reserve_exact(extra)
-            .map_err(|_| FrameError::Busy)?;
-        self.bytes.extend_from_slice(header);
-        self.read = self.bytes.len();
-        self.bytes.resize(total, 0);
-        if !array {
-            self.fields[self.field_count] = if body_len != 0 {
-                (self.read, self.read + size)
-            } else {
-                (self.read - header.len() + 1, self.read - 2)
-            };
-            self.field_count += 1;
-        }
-        self.header_len = 0;
+        self.total_bytes = total;
         if array {
-            self.remaining = size;
+            self.kind = Kind::Array;
+            self.fields
+                .try_reserve_exact(size)
+                .map_err(|_| FrameError::Busy)?;
+            self.remaining_fields = size;
             self.done = size == 0;
-        } else if body_len != 0 {
-            self.body = true;
+        } else if marker == b'$' && !null {
+            if self.kind == Kind::None {
+                self.kind = Kind::Bulk;
+            }
+            let mut body = Vec::new();
+            body.try_reserve_exact(size).map_err(|_| FrameError::Busy)?;
+            self.fields.push(body);
+            self.state = if size > 0 {
+                FieldState::Body { remaining: size }
+            } else {
+                FieldState::Trailer {
+                    seen: 0,
+                    bytes: [0; 2],
+                }
+            };
         } else {
+            self.kind = match marker {
+                b'+' => Kind::Simple,
+                b'-' => Kind::Error,
+                _ => Kind::Null,
+            };
+            if !null {
+                let mut line = Vec::new();
+                line.try_reserve_exact(content.len())
+                    .map_err(|_| FrameError::Busy)?;
+                line.extend_from_slice(content);
+                self.fields.push(line);
+            }
             self.done = true;
         }
+        self.header_len = 0;
         Ok(())
     }
 
-    pub fn decode_request(&self) -> Result<Request<'_>, FrameError> {
-        if !self.done || !self.request || self.bytes.first() != Some(&b'*') {
+    pub fn into_request(self) -> Result<OwnedRequest, FrameError> {
+        if !self.done || !self.request || self.kind != Kind::Array {
             return Err(FrameError::Invalid);
         }
-        let (&(start, end), args) = self.fields[..self.field_count]
-            .split_first()
-            .ok_or(FrameError::Invalid)?;
-        let command = &self.bytes[start..end];
-        match *args {
-            [(k0, k1)] if command.eq_ignore_ascii_case(b"GET") => {
-                Ok(Request::Get(&self.bytes[k0..k1]))
+        let mut fields = self.fields.into_iter();
+        let command = fields.next().ok_or(FrameError::Invalid)?;
+        if command.eq_ignore_ascii_case(b"GET") {
+            let key = fields.next().ok_or(FrameError::Invalid)?;
+            if fields.next().is_some() {
+                return Err(FrameError::Invalid);
             }
-            [(k0, k1), (v0, v1)] if command.eq_ignore_ascii_case(b"SET") => {
-                Ok(Request::Set(&self.bytes[k0..k1], &self.bytes[v0..v1]))
+            Ok(OwnedRequest::Get(key))
+        } else if command.eq_ignore_ascii_case(b"SET") {
+            let key = fields.next().ok_or(FrameError::Invalid)?;
+            let value = fields.next().ok_or(FrameError::Invalid)?;
+            if fields.next().is_some() {
+                return Err(FrameError::Invalid);
             }
-            _ => Err(FrameError::Invalid),
+            Ok(OwnedRequest::Set(key, value))
+        } else {
+            Err(FrameError::Invalid)
         }
     }
 
-    pub fn decode_response(&self) -> Result<Response<'_>, FrameError> {
+    pub fn into_response(self) -> Result<OwnedResponse, FrameError> {
         if !self.done || self.request {
             return Err(FrameError::Invalid);
         }
-        let &[(start, end)] = &self.fields[..self.field_count] else {
-            return Err(FrameError::Invalid);
-        };
-        let field = &self.bytes[start..end];
-        match self.bytes.first() {
-            Some(b'+') if field == b"OK" => Ok(Response::Ok),
-            Some(b'-') => {
-                let text = std::str::from_utf8(field).map_err(|_| FrameError::Invalid)?;
-                Ok(Response::Error(text))
+        let mut fields = self.fields.into_iter();
+        match self.kind {
+            Kind::Simple => {
+                let line = fields.next().ok_or(FrameError::Invalid)?;
+                if line == b"OK" && fields.next().is_none() {
+                    Ok(OwnedResponse::Ok)
+                } else {
+                    Err(FrameError::Invalid)
+                }
             }
-            Some(b'$') if self.bytes == b"$-1\r\n" => Ok(Response::Value(None)),
-            Some(b'$') => Ok(Response::Value(Some(field))),
-            _ => Err(FrameError::Invalid),
+            Kind::Error => {
+                let line = fields.next().ok_or(FrameError::Invalid)?;
+                if fields.next().is_some() {
+                    return Err(FrameError::Invalid);
+                }
+                let text = String::from_utf8(line).map_err(|_| FrameError::Invalid)?;
+                Ok(OwnedResponse::Error(text))
+            }
+            Kind::Null => Ok(OwnedResponse::Value(None)),
+            Kind::Bulk => {
+                let value = fields.next().ok_or(FrameError::Invalid)?;
+                if fields.next().is_some() {
+                    return Err(FrameError::Invalid);
+                }
+                Ok(OwnedResponse::Value(Some(value)))
+            }
+            Kind::None | Kind::Array => Err(FrameError::Invalid),
         }
     }
 }

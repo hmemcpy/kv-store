@@ -167,7 +167,6 @@ fn decoders_share_the_byte_budget_and_release_incomplete_uploads() -> Result<()>
                     value: Value::new(vec![b'x'; 18])?,
                 })
             );
-            assert_eq!(store.reserve().add(1), Err(Rejection::Busy));
             let reservation = decoder.into_reservation();
             let mut spare = store.reserve();
             spare.add(45)?;

@@ -33,6 +33,16 @@ impl Reservation {
         Ok(())
     }
 
+    pub(crate) fn shrink_to(&mut self, target: usize) {
+        let target = u64::try_from(target).unwrap_or(u64::MAX);
+        if let Some(release) = self.bytes.checked_sub(target)
+            && release != 0
+        {
+            self.budget.fetch_sub(release, Relaxed);
+            self.bytes = target;
+        }
+    }
+
     pub(crate) fn covers(&self, budget: &Arc<AtomicU64>, bytes: usize) -> bool {
         Arc::ptr_eq(&self.budget, budget) && self.bytes >= bytes as u64
     }

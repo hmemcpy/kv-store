@@ -91,9 +91,7 @@ impl Config {
             < RECORD_OVERHEAD
                 + (self.key + self.value)
                     .min(self.request.saturating_sub(25))
-                    .min(
-                        usize::try_from(self.inflight.saturating_sub(25) / 2).unwrap_or(usize::MAX),
-                    )
+                    .min(usize::try_from(self.inflight.saturating_sub(25)).unwrap_or(usize::MAX))
         {
             return Err(bad_arg(
                 "--batch-bytes must fit one maximum legal SET record",

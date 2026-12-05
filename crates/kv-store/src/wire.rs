@@ -1,5 +1,5 @@
 use crate::{Command, Key, ReadLease, Rejection, Reservation, Value, WireLimits, WriteError};
-use kv_protocol::{BulkHeader, FrameError, FrameReader, Request};
+use kv_protocol::{BulkHeader, FrameError, FrameReader, OwnedRequest};
 use std::io::{self, IoSlice, Write};
 
 #[derive(Debug, Clone, Copy)]
@@ -27,20 +27,14 @@ impl std::error::Error for DecodeError {}
 /// One frame. Transports feed buffered slices and consume the reported byte count.
 pub struct Decoder {
     reservation: Reservation,
-    frame_reservation: Reservation,
     limits: WireLimits,
     frame: FrameReader,
 }
 
 impl Decoder {
-    pub(crate) fn new(
-        reservation: Reservation,
-        frame_reservation: Reservation,
-        limits: WireLimits,
-    ) -> Self {
+    pub(crate) fn new(reservation: Reservation, limits: WireLimits) -> Self {
         Self {
             reservation,
-            frame_reservation,
             limits,
             frame: FrameReader::new(true, limits.request),
         }
@@ -48,9 +42,7 @@ impl Decoder {
 
     pub fn feed(&mut self, input: &[u8]) -> (usize, Result<Option<Command>, DecodeError>) {
         let (consumed, done) = match self.frame.feed(input, |bytes| {
-            self.frame_reservation
-                .add(bytes)
-                .map_err(|_| FrameError::Busy)
+            self.reservation.add(bytes).map_err(|_| FrameError::Busy)
         }) {
             Ok(step) => step,
             Err(error) => {
@@ -69,29 +61,26 @@ impl Decoder {
     }
 
     fn finish_frame(&mut self) -> Result<Command, DecodeError> {
-        let request = self.frame.decode_request().map_err(|_| DecodeError {
+        let frame = std::mem::replace(&mut self.frame, FrameReader::new(true, 0));
+        let request = frame.into_request().map_err(|_| DecodeError {
             reason: Rejection::InvalidRequest,
             close: false,
         })?;
-        let (key, value) = match request {
-            Request::Get(key) if key.len() <= crate::MAX_KEY => (key, None),
-            Request::Set(key, value)
+        match request {
+            OwnedRequest::Get(key) if key.len() <= crate::MAX_KEY => Ok(Command::Get {
+                key: Key::new(key)?,
+            }),
+            OwnedRequest::Set(key, value)
                 if key.len() <= self.limits.key && value.len() <= self.limits.value =>
             {
-                (key, Some(value))
+                self.reservation.shrink_to(key.len() + value.len());
+                Ok(Command::Set {
+                    key: Key::new(key)?,
+                    value: Value::new(value)?,
+                })
             }
-            _ => return Err(Rejection::TooLarge.into()),
-        };
-        self.reservation
-            .add(key.len() + value.map_or(0, <[u8]>::len))?;
-        let key = Key::new(copy_bytes(key)?)?;
-        Ok(match value {
-            Some(value) => Command::Set {
-                key,
-                value: Value::new(copy_bytes(value)?)?,
-            },
-            None => Command::Get { key },
-        })
+            _ => Err(Rejection::TooLarge.into()),
+        }
     }
 
     pub fn into_reservation(self) -> Reservation {
@@ -104,14 +93,6 @@ impl Decoder {
             .is_partial()
             .then(|| Rejection::InvalidRequest.into())
     }
-}
-
-fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, Rejection> {
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(bytes.len())
-        .map_err(|_| Rejection::Busy)?;
-    copy.extend_from_slice(bytes);
-    Ok(copy)
 }
 
 pub enum Reply {
