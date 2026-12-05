@@ -8,7 +8,7 @@
 //! After a send/read failure, discard this connection and explicitly reconnect.
 //! Bulk replies are limited to the server's 64 MiB hard value limit.
 
-use kv_protocol::{FrameReader, MAX_REPLY_BYTES, Request, Response, encode};
+use kv_protocol::{FrameReader, MAX_REPLY_BYTES, Request, Response};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -29,8 +29,8 @@ pub enum Command {
 impl Command {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         match self {
-            Self::Get(key) => encode(&Request::Get(key)),
-            Self::Set(key, value) => encode(&Request::Set(key, value)),
+            Self::Get(key) => Request::Get(key).encode(),
+            Self::Set(key, value) => Request::Set(key, value).encode(),
         }
     }
 }
@@ -99,14 +99,14 @@ impl Client {
 
     /// GET returns `Bulk(None)` for missing, distinct from `Bulk(Some(vec![]))`.
     pub fn get(&mut self, key: &[u8]) -> io::Result<Reply> {
-        self.send(&encode(&Request::Get(key))?)?;
+        self.send(&Request::Get(key).encode()?)?;
         self.read_reply()
     }
 
     /// Wait for SET's reply. Check for `Reply::Ok`, not just `io::Result::Ok`:
     /// server refusals and OUTCOME_UNKNOWN are returned as `Reply::Error`.
     pub fn set(&mut self, key: &[u8], value: &[u8]) -> io::Result<Reply> {
-        self.send(&encode(&Request::Set(key, value))?)?;
+        self.send(&Request::Set(key, value).encode()?)?;
         self.read_reply()
     }
 
@@ -146,14 +146,10 @@ impl Client {
                 break;
             }
         }
-        match reader.decode().map_err(invalid)? {
+        match reader.decode_response().map_err(invalid)? {
             Response::Ok => Ok(Reply::Ok),
             Response::Value(None) => Ok(Reply::Bulk(None)),
-            Response::Value(Some(value)) => {
-                let mut owned = kv_protocol::buffer(value.len())?;
-                owned.copy_from_slice(value);
-                Ok(Reply::Bulk(Some(owned)))
-            }
+            Response::Value(Some(value)) => Ok(Reply::Bulk(Some(kv_protocol::copy_bytes(value)?))),
             Response::Error(error) => Ok(Reply::Error(error.to_owned())),
         }
     }

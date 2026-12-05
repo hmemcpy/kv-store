@@ -156,7 +156,7 @@ These links pin the server code used in the walkthrough. The relative links go t
 | Free a temporary memory charge | [`Reservation`](../crates/kv-store/src/budget.rs) |
 | The engine and the handle given to each connection | [`Engine` and `Store`](../crates/kv-store/src/engine.rs) |
 | Write and read the two record checksums | [Record format](../crates/kv-store/src/format.rs) and [recovery][recovery] |
-| The two request shapes and three reply shapes | [RESP enums](../crates/protocol/src/lib.rs) and [frame reader](../crates/protocol/src/framing.rs) |
+| The two request shapes and three reply shapes | [Direct RESP2 codec](../crates/protocol/src/lib.rs) and [frame reader](../crates/protocol/src/framing.rs) |
 | The prompt after losing a connection | [`kv-cli` console](../crates/client/src/console.rs) |
 
 ## If they ask how you used AI

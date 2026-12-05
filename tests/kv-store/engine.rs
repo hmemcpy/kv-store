@@ -159,7 +159,7 @@ fn decoders_share_the_byte_budget_and_release_incomplete_uploads() -> Result<()>
     store.reserve().add(64)?;
     assert!(store.get(&Key::new(b"a".to_vec())?)?.is_none());
 
-    let frame = kv_protocol::encode(&kv_protocol::Request::Set(b"a", &[b'x'; 18]))?;
+    let frame = kv_protocol::Request::Set(b"a", &[b'x'; 18]).encode()?;
     for end in 0..=frame.len() {
         let mut decoder = store.decoder();
         let mut command = None;

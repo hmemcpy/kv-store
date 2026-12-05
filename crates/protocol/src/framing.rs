@@ -1,5 +1,4 @@
-use crate::{FrameError, MAX_ARGUMENTS, MAX_HEADER_BYTES, MAX_VALUE_BYTES};
-use serde::Deserialize;
+use crate::{FrameError, MAX_ARGUMENTS, MAX_HEADER_BYTES, MAX_VALUE_BYTES, Request, Response};
 
 /// Reads one bounded frame without consuming the next pipelined message.
 /// Requests are flat bulk-string arrays; replies are simple, error, or bulk strings.
@@ -148,13 +147,42 @@ impl FrameReader {
         Ok(self.done)
     }
 
-    pub fn decode<'de, T: Deserialize<'de>>(&'de self) -> Result<T, FrameError> {
-        if !self.done {
+    pub fn decode_request(&self) -> Result<Request<'_>, FrameError> {
+        if !self.done || !self.request || self.bytes.first() != Some(&b'*') {
             return Err(FrameError::Invalid);
         }
-        T::deserialize(crate::de::Deserializer {
-            bytes: &self.bytes,
-            fields: &self.fields[..self.field_count],
-        })
+        let (&(start, end), args) = self.fields[..self.field_count]
+            .split_first()
+            .ok_or(FrameError::Invalid)?;
+        let command = &self.bytes[start..end];
+        match *args {
+            [(k0, k1)] if command.eq_ignore_ascii_case(b"GET") => {
+                Ok(Request::Get(&self.bytes[k0..k1]))
+            }
+            [(k0, k1), (v0, v1)] if command.eq_ignore_ascii_case(b"SET") => {
+                Ok(Request::Set(&self.bytes[k0..k1], &self.bytes[v0..v1]))
+            }
+            _ => Err(FrameError::Invalid),
+        }
+    }
+
+    pub fn decode_response(&self) -> Result<Response<'_>, FrameError> {
+        if !self.done || self.request {
+            return Err(FrameError::Invalid);
+        }
+        let &[(start, end)] = &self.fields[..self.field_count] else {
+            return Err(FrameError::Invalid);
+        };
+        let field = &self.bytes[start..end];
+        match self.bytes.first() {
+            Some(b'+') if field == b"OK" => Ok(Response::Ok),
+            Some(b'-') => {
+                let text = std::str::from_utf8(field).map_err(|_| FrameError::Invalid)?;
+                Ok(Response::Error(text))
+            }
+            Some(b'$') if self.bytes == b"$-1\r\n" => Ok(Response::Value(None)),
+            Some(b'$') => Ok(Response::Value(Some(field))),
+            _ => Err(FrameError::Invalid),
+        }
     }
 }

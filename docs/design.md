@@ -50,7 +50,7 @@ All crates forbid unsafe code. Workspace lints deny production `unwrap()` and `e
 
 ## Memory limits and batching
 
-Before reading a payload, the reader checks the lengths and reserves space for the buffer. It caps header length and argument count and rejects nested arrays before passing the frame to Serde. Serde borrows bytes from the frame. The server checks the field limits, reserves space, and copies the key and value. The buffer's reservation is released with the decoder. A queued SET keeps its own reservation. The queue limits how many SETs can wait, and the in-flight budget limits the temporary bytes the server counts.
+Before reading a payload, the reader checks the lengths and reserves space for the buffer. It caps header length and argument count and rejects nested arrays before decoding the frame. Decoding borrows bytes directly from the frame. The server checks the field limits, reserves space, and copies the key and value. The buffer's reservation is released with the decoder. A queued SET keeps its own reservation. The queue limits how many SETs can wait, and the in-flight budget limits the temporary bytes the server counts.
 
 A `Reservation` returns its bytes to the budget when dropped. Queued SETs keep a reservation through completion. A GET that finds a value returns a `ReadLease`. It holds the value and its reservation, then adds a reservation for the reply buffer before encoding. Both count until sending ends. If the reply buffer does not fit, GET returns BUSY. Small status replies and frame metadata add a fixed amount of overhead per connection. A slow reader can keep old bytes alive after an overwrite without holding the map lock.
 

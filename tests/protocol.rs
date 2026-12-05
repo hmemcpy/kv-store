@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use kv_protocol::{FrameError, FrameReader, Request, Response, encode, encoded_len};
+use kv_protocol::{FrameError, FrameReader, Request, Response};
 
 fn feed(reader: &mut FrameReader, bytes: &[u8]) -> Result<bool, FrameError> {
     let mut done = false;
@@ -15,12 +15,12 @@ fn feed(reader: &mut FrameReader, bytes: &[u8]) -> Result<bool, FrameError> {
 fn binary_messages_match_resp2_layout() -> Result<(), Box<dyn std::error::Error>> {
     let request = Request::Set(b"k", b"\xff\0\r\n");
     let fixture = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4\r\n\xff\0\r\n\r\n";
-    assert_eq!(encode(&request)?, fixture);
+    assert_eq!(request.encode()?, fixture);
     let mut reader = FrameReader::new(true, fixture.len());
     assert!(feed(&mut reader, fixture)?);
-    assert_eq!(reader.decode::<Request>()?, request);
+    assert_eq!(reader.decode_request()?, request);
     assert_eq!(
-        encode(&Request::Get(b""))?,
+        Request::Get(b"").encode()?,
         b"*2\r\n$3\r\nGET\r\n$0\r\n\r\n"
     );
     for (reply, expected) in [
@@ -33,11 +33,11 @@ fn binary_messages_match_resp2_layout() -> Result<(), Box<dyn std::error::Error>
         ),
         (Response::Error("ERR BUSY"), b"-ERR BUSY\r\n"),
     ] {
-        assert_eq!(encode(&reply)?, expected);
-        assert_eq!(encoded_len(&reply)?, expected.len());
+        assert_eq!(reply.encode()?, expected);
+        assert_eq!(reply.encoded_len()?, expected.len());
         let mut reader = FrameReader::new(false, expected.len());
         assert!(feed(&mut reader, expected)?);
-        assert_eq!(reader.decode::<Response>()?, reply);
+        assert_eq!(reader.decode_response()?, reply);
     }
     for len in [9, 10, 99, 100] {
         let payload = vec![255; len];
@@ -47,10 +47,10 @@ fn binary_messages_match_resp2_layout() -> Result<(), Box<dyn std::error::Error>
             b"\r\n",
         ]
         .concat();
-        assert_eq!(encode(&Request::Get(&payload))?, expected);
+        assert_eq!(Request::Get(&payload).encode()?, expected);
         let mut reader = FrameReader::new(true, expected.len());
         assert!(feed(&mut reader, &expected)?);
-        assert_eq!(reader.decode::<Request>()?, Request::Get(&payload));
+        assert_eq!(reader.decode_request()?, Request::Get(&payload));
         let mut short = FrameReader::new(true, expected.len() - 1);
         assert_eq!(feed(&mut short, &expected), Err(FrameError::TooLarge));
     }
@@ -82,35 +82,23 @@ fn binary_messages_match_resp2_layout() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
-fn serde_derives_define_command_names_and_arguments() -> Result<(), Box<dyn std::error::Error>> {
-    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-    enum Commands<'a> {
-        #[serde(rename = "GET")]
-        Lookup(#[serde(borrow, with = "serde_bytes")] &'a [u8]),
-        #[serde(rename = "SET")]
-        Replace(
-            #[serde(borrow, with = "serde_bytes")] &'a [u8],
-            #[serde(borrow, with = "serde_bytes")] &'a [u8],
-        ),
-    }
+fn command_names_are_case_insensitive() -> Result<(), Box<dyn std::error::Error>> {
     for (command, fixture) in [
         (
-            Commands::Lookup(b"xy"),
+            Request::Get(b"xy"),
             b"*2\r\n$3\r\nGET\r\n$2\r\nxy\r\n".as_slice(),
         ),
         (
-            Commands::Replace(b"a", b"bc"),
+            Request::Set(b"a", b"bc"),
             b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$2\r\nbc\r\n",
         ),
     ] {
-        assert_eq!(encode(&command)?, fixture);
-        assert_eq!(encoded_len(&command)?, fixture.len());
+        assert_eq!(command.encode()?, fixture);
+        assert_eq!(command.encoded_len()?, fixture.len());
         let mut reader = FrameReader::new(true, 1024);
         assert!(feed(&mut reader, &fixture.to_ascii_lowercase())?);
-        assert_eq!(reader.decode::<Commands>()?, command);
+        assert_eq!(reader.decode_request()?, command);
     }
-    assert!(encode(&42u64).is_err());
-    assert!(encode(&vec![1u8, 2]).is_err());
     Ok(())
 }
 
@@ -126,7 +114,7 @@ fn invalid_message_shapes_and_error_lines_are_rejected() -> Result<(), Box<dyn s
     ] {
         let mut reader = FrameReader::new(true, 1024);
         assert!(feed(&mut reader, bytes)?);
-        assert_eq!(reader.decode::<Request>(), Err(FrameError::Invalid));
+        assert_eq!(reader.decode_request(), Err(FrameError::Invalid));
     }
     for bytes in [
         b"+PONG\r\n".as_slice(),
@@ -136,19 +124,19 @@ fn invalid_message_shapes_and_error_lines_are_rejected() -> Result<(), Box<dyn s
     ] {
         let mut reader = FrameReader::new(false, 1024);
         assert!(feed(&mut reader, bytes)?);
-        assert_eq!(reader.decode::<Response>(), Err(FrameError::Invalid));
+        assert_eq!(reader.decode_response(), Err(FrameError::Invalid));
     }
     let mut partial = FrameReader::new(true, 1024);
     assert!(!feed(&mut partial, b"*2\r\n$3\r\nGET\r\n$1\r\nx\r")?);
-    assert_eq!(partial.decode::<Request>(), Err(FrameError::Invalid));
+    assert_eq!(partial.decode_request(), Err(FrameError::Invalid));
     for text in ["ERR\r\n+OK", "ERR\nBUSY", "ERR\rBUSY", &"x".repeat(62)] {
-        assert!(encode(&Response::Error(text)).is_err());
+        assert!(Response::Error(text).encode().is_err());
     }
     let text = "x".repeat(61);
-    let bytes = encode(&Response::Error(&text))?;
+    let bytes = Response::Error(&text).encode()?;
     let mut reader = FrameReader::new(false, 64);
     assert!(feed(&mut reader, &bytes)?);
-    assert_eq!(reader.decode::<Response>()?, Response::Error(&text));
+    assert_eq!(reader.decode_response()?, Response::Error(&text));
     Ok(())
 }
 

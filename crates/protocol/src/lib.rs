@@ -1,13 +1,9 @@
 #![forbid(unsafe_code)]
-//! GET/SET messages with a small Serde codec and bounded TCP framing.
+//! GET/SET RESP2 messages and bounded TCP framing.
 
-mod de;
 mod framing;
-mod ser;
 
 pub use framing::FrameReader;
-pub use ser::{encode, encoded_len};
-use serde::{Deserialize, Serialize};
 use std::io;
 
 pub const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
@@ -15,22 +11,17 @@ pub const MAX_REPLY_BYTES: usize = MAX_VALUE_BYTES + 32;
 pub const MAX_HEADER_BYTES: usize = 64;
 pub const MAX_ARGUMENTS: usize = 8;
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Request<'a> {
-    Get(#[serde(borrow, with = "serde_bytes")] &'a [u8]),
-    Set(
-        #[serde(borrow, with = "serde_bytes")] &'a [u8],
-        #[serde(borrow, with = "serde_bytes")] &'a [u8],
-    ),
+    Get(&'a [u8]),
+    Set(&'a [u8], &'a [u8]),
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Response<'a> {
     Ok,
-    Value(#[serde(borrow, with = "serde_bytes")] Option<&'a [u8]>),
-    Error(#[serde(borrow)] &'a str),
+    Value(Option<&'a [u8]>),
+    Error(&'a str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,20 +37,123 @@ impl std::fmt::Display for FrameError {
     }
 }
 impl std::error::Error for FrameError {}
-impl serde::ser::Error for FrameError {
-    fn custom<T: std::fmt::Display>(_: T) -> Self {
-        Self::Invalid
+
+impl Request<'_> {
+    pub fn encoded_len(&self) -> io::Result<usize> {
+        match self {
+            Self::Get(key) => b"*2\r\n$3\r\nGET\r\n"
+                .len()
+                .checked_add(bulk_len(key.len())?)
+                .ok_or_else(|| io::Error::other(FrameError::TooLarge)),
+            Self::Set(key, value) => b"*3\r\n$3\r\nSET\r\n"
+                .len()
+                .checked_add(bulk_len(key.len())?)
+                .and_then(|n| n.checked_add(bulk_len(value.len()).ok()?))
+                .ok_or_else(|| io::Error::other(FrameError::TooLarge)),
+        }
     }
-}
-impl serde::de::Error for FrameError {
-    fn custom<T: std::fmt::Display>(_: T) -> Self {
-        Self::Invalid
+
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let len = self.encoded_len()?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(io::Error::other)?;
+        match self {
+            Self::Get(key) => {
+                out.extend_from_slice(b"*2\r\n$3\r\nGET\r\n");
+                push_bulk(&mut out, key);
+            }
+            Self::Set(key, value) => {
+                out.extend_from_slice(b"*3\r\n$3\r\nSET\r\n");
+                push_bulk(&mut out, key);
+                push_bulk(&mut out, value);
+            }
+        }
+        Ok(out)
     }
 }
 
-pub fn buffer(len: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
-    bytes.resize(len, 0);
-    Ok(bytes)
+impl Response<'_> {
+    pub fn encoded_len(&self) -> io::Result<usize> {
+        match self {
+            Self::Ok => Ok(b"+OK\r\n".len()),
+            Self::Value(None) => Ok(b"$-1\r\n".len()),
+            Self::Value(Some(bytes)) => bulk_len(bytes.len()),
+            Self::Error(text) => {
+                validate_error(text)?;
+                Ok(1 + text.len() + 2)
+            }
+        }
+    }
+
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let len = self.encoded_len()?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(io::Error::other)?;
+        match self {
+            Self::Ok => out.extend_from_slice(b"+OK\r\n"),
+            Self::Value(None) => out.extend_from_slice(b"$-1\r\n"),
+            Self::Value(Some(bytes)) => push_bulk(&mut out, bytes),
+            Self::Error(text) => {
+                out.push(b'-');
+                out.extend_from_slice(text.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub fn copy_bytes(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes.len())
+        .map_err(io::Error::other)?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+fn validate_error(text: &str) -> io::Result<()> {
+    if text.len() > MAX_HEADER_BYTES - 3 || text.contains(['\r', '\n']) {
+        return Err(io::Error::other(FrameError::Invalid));
+    }
+    Ok(())
+}
+
+fn bulk_len(payload_len: usize) -> io::Result<usize> {
+    1usize
+        .checked_add(decimal_len(payload_len))
+        .and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_add(payload_len))
+        .and_then(|n| n.checked_add(2))
+        .ok_or_else(|| io::Error::other(FrameError::TooLarge))
+}
+
+fn decimal_len(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn push_bulk(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'$');
+    push_decimal(out, bytes.len());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(b"\r\n");
+}
+
+fn push_decimal(out: &mut Vec<u8>, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
 }

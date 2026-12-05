@@ -68,7 +68,7 @@ impl Decoder {
         if !done {
             return Ok(None);
         }
-        let request = self.frame.decode().map_err(|_| DecodeError {
+        let request = self.frame.decode_request().map_err(|_| DecodeError {
             reason: Rejection::InvalidRequest,
             close: false,
         })?;
@@ -122,9 +122,9 @@ pub enum Reply {
 impl Reply {
     pub fn encode(&mut self) -> std::io::Result<Vec<u8>> {
         if let Self::Value(Some(value)) = self {
-            let len = kv_protocol::encoded_len(&Response::Value(Some(value.as_bytes())))?;
+            let len = Response::Value(Some(value.as_bytes())).encoded_len()?;
             if let Err(reason) = value.reserve_output(len) {
-                return kv_protocol::encode(&Response::Error(&format!("ERR {}", reason.code())));
+                return Response::Error(&format!("ERR {}", reason.code())).encode();
             }
         }
         let response = match self {
@@ -132,9 +132,9 @@ impl Reply {
             Self::Value(Some(value)) => Response::Value(Some(value.as_bytes())),
             Self::Value(None) => Response::Value(None),
             Self::Error(error) => {
-                return kv_protocol::encode(&Response::Error(&format!("ERR {}", error.code())));
+                return Response::Error(&format!("ERR {}", error.code())).encode();
             }
         };
-        kv_protocol::encode(&response)
+        response.encode()
     }
 }
