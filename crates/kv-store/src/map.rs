@@ -1,4 +1,4 @@
-use crate::{Key, Rejection, Reservation, SharedValue, TenantId, Value, format};
+use crate::{Key, ReadError, Rejection, Reservation, SharedValue, TenantId, Value, format};
 use std::{
     collections::HashMap,
     io,
@@ -54,15 +54,14 @@ impl Tenant {
         &self,
         key: &Key,
         reservation: &mut Reservation,
-    ) -> Result<Option<SharedValue>, Rejection> {
-        let index = self
-            .index
-            .read()
-            .map_err(|_| Rejection::WritesUnavailable)?;
+    ) -> Result<Option<SharedValue>, ReadError> {
+        let index = self.index.read().map_err(|_| ReadError::Unavailable)?;
         let Some(value) = index.get(key.as_bytes()) else {
             return Ok(None);
         };
-        reservation.add(value.as_bytes().len())?;
+        reservation
+            .add(value.as_bytes().len())
+            .map_err(|_| ReadError::Busy)?;
         Ok(Some(value.clone()))
     }
 

@@ -233,6 +233,10 @@ fn shutdown_drains_accepted_writes_with_bounded_batches() -> Result<()> {
         ),
         Err(Rejection::WritesUnavailable)
     );
+    assert_eq!(
+        store.get(&Key::new(vec![0])?).err(),
+        Some(kv_store::ReadError::Unavailable)
+    );
     let recovered = Engine::start(config(&data.0, &[])?)?;
     for (i, bytes) in values.iter().enumerate() {
         let key = Key::new(vec![u8::try_from(i)?])?;

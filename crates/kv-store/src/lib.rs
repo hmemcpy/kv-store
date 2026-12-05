@@ -47,6 +47,12 @@ pub enum Rejection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    Busy,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteError {
     Rejected(Rejection),
     OutcomeUnknown,
@@ -102,6 +108,16 @@ impl fmt::Display for Rejection {
     }
 }
 impl std::error::Error for Rejection {}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy => f.write_str("BUSY"),
+            Self::Unavailable => f.write_str("store unavailable"),
+        }
+    }
+}
+impl std::error::Error for ReadError {}
 
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

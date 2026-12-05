@@ -1,4 +1,7 @@
-use crate::{Command, Config, Engine, Key, Reply, Reservation, Store, Value, WriteError};
+use crate::{
+    Command, Config, Engine, Key, ReadError, Rejection, Reply, Reservation, Store, Value,
+    WriteError,
+};
 use std::{
     io::{self, BufRead, BufReader, IoSlice, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -164,15 +167,13 @@ fn connection(socket: TcpStream, timeout: Duration, store: &Store) -> io::Result
                 Ok(None) => {}
                 Ok(Some(Command::Get { key })) => {
                     drop(decoder);
-                    if store.is_stopping() {
-                        return Ok(());
+                    match store.get(&key) {
+                        Ok(value) => break (Reply::Value(value), false),
+                        Err(ReadError::Busy) => {
+                            break (Reply::Error(Rejection::Busy.into()), false);
+                        }
+                        Err(ReadError::Unavailable) => return Ok(()),
                     }
-                    break (
-                        store
-                            .get(&key)
-                            .map_or_else(|reason| Reply::Error(reason.into()), Reply::Value),
-                        false,
-                    );
                 }
                 Ok(Some(Command::Set { key, value })) => {
                     let result = set_waiter.submit(store, key, value, decoder.into_reservation());

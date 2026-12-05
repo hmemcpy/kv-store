@@ -1,5 +1,5 @@
 use crate::{
-    Config, Decoder, Key, Rejection, Reservation, SharedValue, Value, WriteError,
+    Config, Decoder, Key, ReadError, Rejection, Reservation, SharedValue, Value, WriteError,
     disk::Directory,
     format,
     map::Tenant,
@@ -121,9 +121,9 @@ impl Store {
         Decoder::new(self.reserve(), self.0.config.wire_limits())
     }
 
-    pub fn get(&self, key: &Key) -> Result<Option<ReadLease>, Rejection> {
+    pub fn get(&self, key: &Key) -> Result<Option<ReadLease>, ReadError> {
         if self.is_stopping() {
-            return Err(Rejection::WritesUnavailable);
+            return Err(ReadError::Unavailable);
         }
         let mut reservation = self.reserve();
         Ok(self.1.get(key, &mut reservation)?.map(|value| ReadLease {

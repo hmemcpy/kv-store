@@ -1,4 +1,6 @@
-use kv_store::{Command, Config, Engine, Reply, ReplyWire, Store, WriteError};
+use kv_store::{
+    Command, Config, Engine, ReadError, Rejection, Reply, ReplyWire, Store, WriteError,
+};
 use std::{
     io::{self, BufRead, IoSlice, Write},
     thread,
@@ -165,15 +167,11 @@ async fn connection(
             }
             Some(Ok(Command::Get { key })) => {
                 drop(decoder);
-                if store.is_stopping() {
-                    break;
+                match store.get(&key) {
+                    Ok(value) => (Reply::Value(value), false),
+                    Err(ReadError::Busy) => (Reply::Error(Rejection::Busy.into()), false),
+                    Err(ReadError::Unavailable) => break,
                 }
-                (
-                    store
-                        .get(&key)
-                        .map_or_else(|reason| Reply::Error(reason.into()), Reply::Value),
-                    false,
-                )
             }
             Some(Ok(Command::Set { key, value })) => {
                 let (tx, rx) = oneshot::channel();
