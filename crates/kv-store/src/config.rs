@@ -1,8 +1,8 @@
 use crate::{MAX_KEY, MAX_VALUE, TenantId, format::RECORD_OVERHEAD};
-use clap::{CommandFactory, FromArgMatches, Parser, builder::TypedValueParser, error::ErrorKind};
+use clap::{CommandFactory, FromArgMatches, Parser, error::ErrorKind};
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -12,56 +12,116 @@ const MIB: usize = 1024 * KIB;
 const DEFAULT_MAX_VALUE_BYTES: usize = MIB;
 const DEFAULT_REQUEST_HEADROOM_BYTES: usize = 2 * KIB;
 const DEFAULT_INFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
+/// Wire size of `SET "" ""` (`*3\r\n$3\r\nSET\r\n$0\r\n\r\n$0\r\n\r\n`).
+const MIN_SET_FRAME_BYTES: usize = 25;
 
-#[derive(Clone, Parser)]
-#[command(version, about = "Persistent GET/SET server for trusted local clients")]
+#[derive(Clone, Debug)]
 pub struct Config {
+    pub data_dir: PathBuf,
+    pub bind: SocketAddr,
+    pub(crate) tenant: TenantId,
+    pub connections: usize,
+    pub key: usize,
+    pub value: usize,
+    pub request: usize,
+    pub queue: usize,
+    pub inflight: u64,
+    pub tenant_quota: usize,
+    pub node_quota: usize,
+    pub batch: usize,
+    pub timeout: Duration,
+}
+
+#[derive(Parser)]
+#[command(version, about = "Persistent GET/SET server for trusted local clients")]
+struct CliArgs {
     /// Directory containing append.aof and LOCK
     #[arg(long, value_name = "DIR")]
-    pub(crate) data_dir: PathBuf,
+    data_dir: PathBuf,
     /// Loopback IP and port; port zero chooses a free port
     #[arg(long, default_value = "127.0.0.1:0", value_name = "IP:PORT")]
-    pub(crate) bind: SocketAddr,
+    bind: SocketAddr,
     /// Tenant served by all connections
-    #[arg(long, default_value = "1", value_parser = clap::value_parser!(u64).map(TenantId))]
-    pub(crate) tenant: TenantId,
+    #[arg(long, default_value_t = 1)]
+    tenant: u64,
     /// Maximum simultaneous connections
     #[arg(long = "max-connections", default_value_t = 128)]
-    pub(crate) connections: usize,
+    connections: usize,
     /// Maximum key bytes in a new SET
     #[arg(long = "max-key-bytes", default_value_t = KIB)]
-    pub(crate) key: usize,
+    key: usize,
     /// Maximum value bytes in a new SET
     #[arg(long = "max-value-bytes", default_value_t = DEFAULT_MAX_VALUE_BYTES)]
-    pub(crate) value: usize,
+    value: usize,
     /// Maximum bytes in one encoded request
     #[arg(long = "max-request-bytes", default_value_t = DEFAULT_MAX_VALUE_BYTES + DEFAULT_REQUEST_HEADROOM_BYTES)]
-    pub(crate) request: usize,
+    request: usize,
     /// Maximum SETs waiting for the writer
     #[arg(long = "queue-capacity", default_value_t = 128)]
-    pub(crate) queue: usize,
+    queue: usize,
     /// Shared byte budget for requests, queued writes, and read replies
     #[arg(long = "inflight-bytes", default_value_t = DEFAULT_INFLIGHT_BYTES)]
-    pub(crate) inflight: u64,
+    inflight: u64,
     /// Maximum current key/value bytes per tenant
     #[arg(long = "tenant-quota-bytes", default_value_t = 512 * MIB)]
-    pub(crate) tenant_quota: usize,
+    tenant_quota: usize,
     /// Maximum current key/value bytes across tenants
     #[arg(long = "node-quota-bytes", default_value_t = 512 * MIB)]
-    pub(crate) node_quota: usize,
+    node_quota: usize,
     /// Maximum encoded record bytes per sync
     #[arg(long = "batch-bytes", default_value_t = 4 * MIB)]
-    pub(crate) batch: usize,
+    batch: usize,
     /// Deadline for each request read and reply write, not disk sync
-    #[arg(long = "io-timeout-ms", default_value = "5000", value_parser = clap::value_parser!(u64).map(Duration::from_millis))]
-    pub(crate) timeout: Duration,
+    #[arg(long = "io-timeout-ms", default_value_t = 5000)]
+    timeout_ms: u64,
+}
+
+impl From<CliArgs> for Config {
+    fn from(args: CliArgs) -> Self {
+        Self {
+            data_dir: args.data_dir,
+            bind: args.bind,
+            tenant: TenantId(args.tenant),
+            connections: args.connections,
+            key: args.key,
+            value: args.value,
+            request: args.request,
+            queue: args.queue,
+            inflight: args.inflight,
+            tenant_quota: args.tenant_quota,
+            node_quota: args.node_quota,
+            batch: args.batch,
+            timeout: Duration::from_millis(args.timeout_ms),
+        }
+    }
 }
 
 impl Config {
+    /// Creates a configuration with default limits for `data_dir`.
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tenant: TenantId(1),
+            connections: 128,
+            key: KIB,
+            value: DEFAULT_MAX_VALUE_BYTES,
+            request: DEFAULT_MAX_VALUE_BYTES + DEFAULT_REQUEST_HEADROOM_BYTES,
+            queue: 128,
+            inflight: DEFAULT_INFLIGHT_BYTES,
+            tenant_quota: 512 * MIB,
+            node_quota: 512 * MIB,
+            batch: 4 * MIB,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
     /// Parse arguments including the executable name, then check store limits.
     pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self, clap::Error> {
-        let mut command = Self::command();
-        let config = Self::from_arg_matches(&command.try_get_matches_from_mut(args)?)?;
+        let mut command = CliArgs::command();
+        let config = Self::from(CliArgs::from_arg_matches(
+            &command.try_get_matches_from_mut(args)?,
+        )?);
         config
             .validate()
             .map_err(|error| command.error(ErrorKind::ValueValidation, error))?;
@@ -69,6 +129,10 @@ impl Config {
     }
 
     pub fn validate(&self) -> io::Result<()> {
+        debug_assert_eq!(
+            kv_protocol::Request::Set(b"", b"").encoded_len().ok(),
+            Some(MIN_SET_FRAME_BYTES)
+        );
         let bad_arg = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         if !self.bind.ip().is_loopback() {
             return Err(bad_arg("--bind must use a loopback IP"));
@@ -87,12 +151,13 @@ impl Config {
                 "invalid connection, queue, request, in-flight, or time limit",
             ));
         }
-        if self.batch
-            < RECORD_OVERHEAD
-                + (self.key + self.value)
-                    .min(self.request.saturating_sub(25))
-                    .min(usize::try_from(self.inflight.saturating_sub(25)).unwrap_or(usize::MAX))
-        {
+        let max_legal_payload = (self.key + self.value)
+            .min(self.request.saturating_sub(MIN_SET_FRAME_BYTES))
+            .min(
+                usize::try_from(self.inflight.saturating_sub(MIN_SET_FRAME_BYTES as u64))
+                    .unwrap_or(usize::MAX),
+            );
+        if self.batch < RECORD_OVERHEAD + max_legal_payload {
             return Err(bad_arg(
                 "--batch-bytes must fit one maximum legal SET record",
             ));

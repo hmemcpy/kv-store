@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-use clap::Parser;
 use kv_store::{Config, Engine, Key, Rejection, Store, Value};
 use std::{
     ffi::OsString,
     fs,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -54,14 +54,14 @@ fn config(path: &Path, extra: &[&str]) -> Result<Config> {
 
 #[test]
 fn invalid_library_config_does_not_create_storage() -> Result<()> {
-    for option in ["--max-key-bytes=1048577", "--bind=0.0.0.0:0"] {
+    let mut oversized_key = Config::new(PathBuf::new());
+    oversized_key.key = 1_048_577;
+    let mut non_loopback = Config::new(PathBuf::new());
+    non_loopback.bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+    for mut config in [oversized_key, non_loopback] {
         let data = DataDir::new()?;
-        let config = Config::try_parse_from([
-            OsString::from("kv-server"),
-            OsString::from("--data-dir"),
-            data.0.clone().into(),
-            option.into(),
-        ])?;
+        config.data_dir = data.0.clone();
         let Err(error) = Engine::start(config.clone()) else {
             panic!("engine accepted invalid config");
         };
