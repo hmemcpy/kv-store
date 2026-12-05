@@ -2,6 +2,10 @@ use anyhow::{Context, ensure};
 use kv_client::{Client, Command, Reply};
 use std::io::{self, BufRead, Read, Write};
 
+#[cfg(test)]
+#[path = "../../../tests/client/console.rs"]
+mod tests;
+
 const MAX_LINE: usize = 8 << 20;
 const HELP: &str = r#"GET key            Read a value
 SET key value      Write a value and wait for its durable acknowledgement
@@ -10,7 +14,8 @@ QUIT or EXIT       Close this client, not the server (EOF also exits)
 Commands are case-insensitive. Quote arguments with '...' or "...".
 Use "" for empty bytes. Escapes in or outside quotes: \\, \', \", \n, \r, \t, \0, \xHH.
 Values print quoted and escaped; (nil) means missing. Input lines are limited to 8 MiB.
-No automatic retries: an unacknowledged SET may have committed."#;
+In a terminal, the next GET or SET after a disconnect tries to reconnect.
+Failed commands are never replayed."#;
 
 enum Input {
     Command(Command),
@@ -20,15 +25,21 @@ enum Input {
 }
 
 pub fn run(
-    client: &mut Client,
+    client: Client,
+    mut connect: impl FnMut() -> anyhow::Result<Client>,
     mut input: impl BufRead,
     output: &mut impl Write,
     interactive: bool,
 ) -> anyhow::Result<()> {
+    let mut client = Some(client);
     let mut line = Vec::new();
     loop {
         if interactive {
-            write!(output, "kv> ")?;
+            if client.is_some() {
+                write!(output, "kv> ")?;
+            } else {
+                write!(output, "kv (disconnected)> ")?;
+            }
         }
         output.flush()?;
         line.clear();
@@ -46,10 +57,39 @@ pub fn run(
             Ok(Input::Help) => writeln!(output, "{HELP}")?,
             Err(error) => writeln!(output, "(error) {error}")?,
             Ok(Input::Command(command)) => {
-                let reply = client.request(&command).context(
-                    "connection failed; an unacknowledged SET may have committed; no retry attempted",
-                )?;
-                print_reply(output, &reply)?;
+                let frame = command.encode().context("could not encode command")?;
+                let connection = match client.as_mut() {
+                    Some(connection) => connection,
+                    None => match connect() {
+                        Ok(connection) => client.insert(connection),
+                        Err(error) => {
+                            writeln!(output, "(error) {error:#}. Command was not sent.")?;
+                            continue;
+                        }
+                    },
+                };
+                let result = connection
+                    .send(&frame)
+                    .and_then(|()| connection.read_reply());
+                match result {
+                    Ok(reply) => print_reply(output, &reply)?,
+                    Err(error) => {
+                        let message = match command {
+                            Command::Get(_) => {
+                                "connection failed before GET returned a reply; no retry attempted"
+                            }
+                            Command::Set(_, _) => {
+                                "connection failed; an unacknowledged SET may have committed; no retry attempted"
+                            }
+                        };
+                        let error = anyhow::Error::new(error).context(message);
+                        if !interactive {
+                            return Err(error);
+                        }
+                        client = None;
+                        writeln!(output, "(error) {error:#}")?;
+                    }
+                }
             }
         }
     }

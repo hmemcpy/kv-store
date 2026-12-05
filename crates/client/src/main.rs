@@ -35,8 +35,12 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = Args::parse();
-    let mut client = Client::connect(args.addr, Duration::from_millis(args.timeout_ms))
-        .with_context(|| format!("could not connect to {}", args.addr))?;
+    let timeout = Duration::from_millis(args.timeout_ms);
+    let connect = || {
+        Client::connect(args.addr, timeout)
+            .with_context(|| format!("could not connect to {}", args.addr))
+    };
+    let client = connect()?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let interactive = stdin.is_terminal() && stdout.is_terminal();
@@ -48,7 +52,7 @@ fn run() -> Result<()> {
             args.addr
         )?;
     }
-    console::run(&mut client, stdin.lock(), &mut output, interactive)
+    console::run(client, connect, stdin.lock(), &mut output, interactive)
         .context("console session failed")?;
     Ok(())
 }

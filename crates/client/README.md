@@ -91,7 +91,11 @@ kv> GET absent
 (nil)
 ```
 
-Values print in quotes. Control bytes, non-ASCII bytes, backslashes and double quotes are escaped, so binary values cannot inject terminal controls. Server error text is escaped too. Syntax errors and complete server errors print `(error)` and leave the console running. A network/protocol failure exits with status 1 and a warning about unknown write outcomes. Invalid startup options exit with clap's status 2; oversized console input exits with status 1. Normal EOF or QUIT exits with status 0; recoverable command errors do not change that exit status.
+Values print in quotes. Control bytes, non-ASCII bytes, backslashes and double quotes are escaped, so binary values cannot inject terminal controls. Server error text is escaped too. Syntax errors and complete server errors print `(error)` and leave the console running.
+
+When an interactive command loses its reply because of a network or protocol failure, the console reports the failure and returns to a disconnected prompt. The next GET or SET attempts to connect once before sending. If the connection attempt fails, that command is skipped and the prompt stays open. Failed commands are never replayed. Only a SET that fails during a send or reply read warns that the write may have committed.
+
+With redirected input or output, a network or protocol failure ends the session with status 1. A startup connection failure or oversized console input also exits with status 1. Invalid startup options exit with clap's status 2. Normal EOF or QUIT exits with status 0.
 
 Prompts and the connection banner appear only when both stdin and stdout are terminals. Redirected input works without prompts:
 
@@ -100,4 +104,4 @@ printf 'SET greeting "hello world"\nGET greeting\n' | \
   cargo run -q -p kv-client --bin kv-cli -- --addr 127.0.0.1:6379
 ```
 
-The console uses the terminal's ordinary line input. Command history, completion, automatic reconnect, TLS/authentication and async client operations are not included.
+The console uses the terminal's ordinary line input. Command history, completion, TLS/authentication and async client operations are not included.
