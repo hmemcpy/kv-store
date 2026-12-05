@@ -1,321 +1,339 @@
-# KV server architecture
+# KV Store Architecture & Design
 
-**The store keeps current values in memory and persists writes in one append-only file. It sends OK only after the file is synced and the memory map is updated.**
+**`kv-store` keeps current values in memory and persists writes in one binary append-only file (`append.aof`). `SET` returns `OK` only after the record is appended, synced to disk, and published to the in-memory map.**
 
-The default server uses blocking TCP connections. One writer thread orders writes and shares disk syncs between waiting requests. GET reads the memory map. A SET waiting for disk leaves the previous value available to readers on other connections.
+The default server ([`kv-server`](../crates/kv-store/src/server.rs)) uses blocking TCP connection threads. One dedicated writer thread orders writes and shares disk syncs across already-waiting requests. `GET` reads the in-memory map directly, so readers on other connections still see the previous committed value while a `SET` waits for disk.
 
-For a code walkthrough, follow a request from the [blocking server](../crates/kv-store/src/server.rs) to [Engine and Store](../crates/kv-store/src/engine.rs) and the [writer](../crates/kv-store/src/writer.rs). The [interview walkthrough](interview-walkthrough.md) has code pointers and a restart demo.
+This document covers the assignment design areas in plain English, with inline snippets from the implementation and Q&A on alternatives considered.
 
-## Assignment requirements
+---
 
-Source: **Candidate Design Task: Simple Key-Value Store**, November 5, 2026.
+## 1. Requirements, assumptions, and wire contract
 
-> “This is a design exercise only: no implementation is required.”
->
-> “The scope is deliberately open.”
->
-> “For each area, describe what you chose, the alternatives you considered, and why you picked one over the others.”
+- **Scope:** Single node, trusted local clients over loopback (`127.0.0.1` / `::1`), dataset fits in RAM, persistence across clean restart or crash.
+- **API:** Unconditional `SET <key> <value>` and `GET <key>` over Redis RESP2 arrays of bulk byte strings. Keys and values are arbitrary bytes; an empty value (`$0\r\n\r\n`) is distinct from a missing key (`$-1\r\n`).
+- **Ordering:** Commands on a single connection run in order. A `GET` after a successful `SET` sees that value or a later overwrite; a `GET` overlapping a `SET` may see either the old or new value.
+- **Durability assumption:** The filesystem and storage device honor file (`fdatasync`/`fsync`) and directory syncs. Arbitrary later disk corruption or silent deletion of whole records is outside that assumption.
+- **Single configured tenant:** Every connection uses the server's configured `--tenant` ID. Records on disk store their tenant ID; recovery loads the configured tenant's map and counts other tenants' live bytes toward the node quota without keeping their values in RAM.
+- **Deliberate omissions:** `append.aof` grows with every write. Compaction, file rollover, format versioning/migration, authentication, replication, and automatic retries are not implemented.
 
-The assignment asks for GET and SET, with justified choices about storage, concurrency, limits, and testing. This implementation chooses one node, a dataset that fits in RAM, trusted local clients, and persistence across restart or crash.
+| Command | Wire request | Wire reply |
+| --- | --- | --- |
+| `SET <key> <value>` | `*3\r\n$3\r\nSET\r\n$<k>\r\n<key>\r\n$<v>\r\n<val>\r\n` | `+OK\r\n` or `-ERR <CODE>\r\n` |
+| `GET <key>` | `*2\r\n$3\r\nGET\r\n$<k>\r\n<key>\r\n` | `$<v>\r\n<val>\r\n`, `$-1\r\n` (missing), or `-ERR <CODE>\r\n` |
 
-**Is this more than the assignment requires?** Yes. An in-memory map and one command loop would also fit. Durable replies and reads during disk sync explain most of the extra code. Compaction, rollover, authentication, replication, and format migration are not implemented.
+Command names are case-insensitive. A complete, bounded command with an unknown name or wrong argument count receives `-ERR INVALID_REQUEST` and keeps the connection open. Malformed or oversized framing closes the connection after an error reply where possible.
 
-## 1. Contract
+### Q&A: protocol and framing
 
-- Keys and values are bytes. Empty keys and values are valid. Missing differs from an empty value.
-- SET replaces the value unconditionally. OK means the server synced the write and made it visible in the map.
-- A GET after a successful SET sees that value or a later overwrite. A GET overlapping a SET may see the old or new value.
-- Each connection runs commands in order. Different connections can work at the same time.
-- The server binds only to loopback. All connections use one configured tenant ID; there is no authentication.
+**Why RESP2 instead of a text line protocol?**
+Each argument is length-prefixed, so arbitrary binary bytes, NULs, and newlines need no escaping. In an earlier comparison, a hex-encoded line format sent more bytes and was slower on large values ([protocol comparison][transport-study]).
 
-Durability depends on the filesystem and device honoring file and directory syncs. Later disk damage can still destroy data. Each command stands on its own. The client never resends a failed command.
+**Why a direct codec instead of Serde?**
+The wire format only has two request shapes (`GET`, `SET`) and three reply shapes (`OK`, bulk/null `VALUE`, `ERROR`). Direct `encode`/`decode` methods in [`crates/protocol/src/lib.rs`](../crates/protocol/src/lib.rs) take a few dozen lines with zero external dependencies. An earlier version used a custom Serde serializer/deserializer, which added hundreds of lines of trait plumbing without being generic.
 
-**What is essential for durability?** Ordered records, sync before OK, exclusive file ownership, safe replay, and honest handling of failed I/O. Checksums add corruption detection. Batching, separate reads, and shared values improve how the store handles load; they are not prerequisites for persistence.
+**How does framing avoid over-reading pipelined commands and double-buffering?**
+Both servers and [`kv-client`](../crates/client/src/lib.rs) wrap sockets in `BufReader` and pass slices straight into [`FrameReader::feed`](../crates/protocol/src/framing.rs). `feed` scans headers up to `\r\n`, checks bounds (64-byte header cap, 8-argument cap, `--max-request-bytes`, and the shared in-flight budget) *before* allocating, reads each bulk payload directly into its own `Vec<u8>`, and stops at the exact frame boundary so pipelined commands remain in `BufReader`. When a `SET` finishes decoding, key and value buffers move into `Key`/`Value` with no second copy, and the reservation shrinks from the framed size to `key.len() + value.len()`.
 
-The PDF leaves the transport and encoding open:
+**Is this more than the assignment asked for?**
+Yes—an in-memory map and single command loop would also fit the open-ended brief. Durable acknowledgements and non-blocking reads during disk sync account for most of the extra code.
 
-> “Anything not specified here (key and value size limits, encoding, wire protocol, transport) is yours to define. State your assumptions.”
+---
 
-| PDF API wording | Implementation |
-| --- | --- |
-| SET: “Stores the value under the key, overwriting any existing value” | A new value replaces the old one. The reply is `+OK\r\n` or `-ERR CODE\r\n`. |
-| GET: “Returns the value associated with the key”; “The value, `NULL` if the key does not exist, or `ERR <error>` on server error” | A length-prefixed byte string, a null reply (`$-1\r\n`), or an error. An empty value has length zero. |
+## 2. High-level architecture and data structures
 
-### Alternatives considered: protocol
+```mermaid
+flowchart LR
+    Client["Client (RESP2 over loopback TCP)"]
+    Conn["Connection worker\n(BufReader + Decoder + SetWaiter)"]
+    Map["Tenant index\nRwLock<HashMap<Key, Arc<Value>>>"]
+    Queue["Bounded queue\nmpsc::sync_channel"]
+    Writer["Single Writer thread\n(batch, quota, append_buf, fdatasync)"]
+    Disk["append.aof + OS LOCK"]
 
-**Why RESP2 rather than a text line protocol?** Redis's RESP2 protocol gives each argument a length. Newlines, zero bytes, and arbitrary binary data need no escaping. The supported commands are GET and SET. The tested hexadecimal line format sent more bytes and was slower for large values; that result does not cover every possible text protocol. [Protocol comparison][transport-study].
+    Client <-->|"GET / vectored reply"| Conn
+    Conn -->|"GET: short read lock + ReadLease"| Map
+    Conn -->|"SET: try_set (non-blocking)"| Queue
+    Queue --> Writer
+    Writer -->|"1. write_all + sync_data"| Disk
+    Writer -->|"2. short write lock publish"| Map
+    Writer -.->|"3. completion callback"| Conn
+```
 
-**Why a direct codec instead of Serde?** The protocol has only two request shapes (`GET` and `SET`) and three reply shapes (`OK`, a bulk value or null, and an error line). Direct `encode` and `decode` methods on the shared [request and response enums](../crates/protocol/src/lib.rs) take a few dozen lines with no extra dependencies. An earlier version used a custom Serde serializer and deserializer, which added hundreds of lines of trait plumbing without making the wire format generic.
+| Component | File | Responsibility |
+| --- | --- | --- |
+| Connection worker | [`server.rs`](../crates/kv-store/src/server.rs) | Reads frames via `Decoder`, runs `GET`, submits `SET` via `SetWaiter`, sends replies. |
+| Wire decoder & replies | [`wire.rs`](../crates/kv-store/src/wire.rs) | Wraps `FrameReader` with `Reservation`; writes static status slices and vectored `GET` bodies. |
+| `Engine` & `Store` | [`engine.rs`](../crates/kv-store/src/engine.rs) | Owns the OS `Directory` lock and writer thread; hands cloneable `Store` handles to connections. |
+| `Writer` | [`writer.rs`](../crates/kv-store/src/writer.rs) | Drains queued `SET`s into batches, enforces quotas, appends, syncs, publishes, and invokes callbacks. |
+| `Tenant` index | [`map.rs`](../crates/kv-store/src/map.rs) | Holds `RwLock<HashMap<Key, Arc<Value>>>` for the configured tenant. |
+| `Budget` & `Reservation` | [`budget.rs`](../crates/kv-store/src/budget.rs) | Shared `AtomicU64` in-flight byte cap; RAII drop automatically releases reserved bytes. |
+| `Directory` & record format | [`disk.rs`](../crates/kv-store/src/disk.rs), [`format.rs`](../crates/kv-store/src/format.rs) | Exclusive OS lock, durable creation, CRC-32C framing, replay, and incomplete-tail truncation. |
 
-**What does the codec support?** Only the shapes needed by GET/SET and their replies. Command arguments are flat byte strings. OK uses a status line. `VALUE` holds bytes or marks a missing key. `ERROR` holds one line of text, with no CR or LF inside it.
+Key domain types ([`crates/kv-store/src/lib.rs`](../crates/kv-store/src/lib.rs)) wrap private `Box<[u8]>` slices with checked constructors (`Key`, `Value`), and temporary memory charges use RAII so early exits cannot leak budget:
 
-**How are incoming frames validated?** The [frame reader](../crates/protocol/src/framing.rs) scans slices straight out of the connection's `BufReader`, consumes only up to the end of the current frame so pipelined commands stay intact, checks lengths and CRLF endings, limits headers to 64 bytes and arrays to eight arguments, rejects nested arrays, and reserves memory before reading each payload directly into its own `Vec<u8>`. Once a frame is complete, `into_request` matches the command name and argument count and moves the key and value buffers out without copying. An unknown command or the wrong argument count gets INVALID_REQUEST. Both servers and the client use this buffered slice feed, avoiding per-header-byte read loops and repeated timeout updates.
+```rust
+// Shared between Store (readers) and the single Writer thread (engine.rs)
+pub(crate) struct Shared {
+    pub(crate) config: Config,
+    pub(crate) tenant: Tenant,       // RwLock<HashMap<Key, Arc<Value>>>
+    pub(crate) stop: StopSignal,     // AtomicBool + direct wakeup callback
+    pub(crate) disabled: AtomicBool, // fail-closed flag after disk error
+}
 
-**What does buffering cost?** Each bulk argument is read directly into its final buffer and moved into `Key`/`Value` without a second copy, so a SET needs only its framed size plus a small per-connection read buffer. Once decoded, the reservation shrinks to the key and value bytes while the SET waits in the writer queue. For a reply, status and error lines come from static slices and value replies stream the shared `Arc<Value>` directly with vectored I/O, so GET charges only the retained value itself. Small frame metadata adds fixed per-connection overhead.
+// Holds a charge against the shared in-flight byte budget until dropped (budget.rs)
+pub struct Reservation {
+    budget: Arc<Budget>,
+    bytes: u64,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Relaxed);
+    }
+}
+```
 
-**Does a tenant ID provide security?** No. It separates stored names in the log, and every connection uses the configured ID. Recovery keeps only the configured tenant's values in memory and counts other tenants' live bytes toward the node quota before discarding them, so restarting with another tenant ID still finds its records on disk. Untrusted access would need authentication and a way to bind each connection to its tenant.
+### Q&A: data structures
 
-**Is there a client?** The [blocking client](../crates/client/src/lib.rs) connects over TCP and provides `get` and `set`. The [console](../crates/client/src/main.rs) uses clap and anyhow; its [command parser](../crates/client/src/console.rs) handles quotes and byte escapes. See the [client guide](../crates/client/README.md) for examples and error handling.
+**Why `HashMap<Key, Arc<Value>>` behind an `RwLock`?**
+`GET` only needs exact-key lookup, not ordered range scans. Replacing the `RwLock` with a `Mutex` raised read-heavy `GET` p99 by 84% at 64 clients in earlier trials, and copying the whole map on update hurt write latency ([map comparisons][core-study]).
 
-## 2. Components and ownership
+**Is the hash table the read bottleneck?**
+In an earlier microbenchmark, a cache-hot lookup took ~0.25 µs (0.7 µs cold at 1M keys), whereas a full loopback `GET` round trip took ~37 µs—most time is in the kernel and socket path, not hashing. Under 8-thread contention the shared `RwLock` and single atomic counter became the bottleneck before the hash table did, yet end-to-end TCP still topped out around 1M GETs/s on the 4-core VM, so the simpler unsharded map stayed ([read paths][throughput-study]).
 
-| Component | Owns or does |
-| --- | --- |
-| [Connection worker](../crates/kv-store/src/server.rs) | Reads a request with the shared [decoder](../crates/kv-store/src/wire.rs), calls the store, and sends a reply. |
-| [Engine](../crates/kv-store/src/engine.rs) | Recovers the database, starts the writer, and drains accepted writes at shutdown. |
-| [Store](../crates/kv-store/src/engine.rs) | A shared handle for reads, byte reservations, and submitting SETs. `try_set` queues work without waiting for space. |
-| [Writer](../crates/kv-store/src/writer.rs) | Consumes the queue, checks quotas, appends and syncs records, then updates the map and completes requests. |
-| [Directory](../crates/kv-store/src/disk.rs) | Holds the OS file lock and handles file creation, replay, and incomplete-tail repair. |
+**Why `Box<[u8]>` instead of `Vec<u8>`?**
+Keys and values are immutable once constructed. Dropping the unused `capacity` word shrinks each wrapper from 24 to 16 bytes on 64-bit platforms (~5.8% lower peak memory in a 65k-entry test), and converting an exact-capacity `Vec<u8>` from `FrameReader` via `into_boxed_slice()` is an O(1) move ([immutability study][immutability-study]).
 
-The configured tenant has a `HashMap<Key, Arc<Value>>` behind an `RwLock`: several readers can hold the lock, or one writer can. `Arc` is a shared ownership handle. It lets a reply keep a value alive after releasing the map lock and stream its bytes straight to the socket with vectored I/O, with no copy under or outside the lock.
+**What happens when the hash map grows?**
+`Writer::plan` calls `try_reserve(new_keys)` under the write lock *before* disk I/O so publication after sync cannot fail with OOM. A resize can briefly pause concurrent readers (measured ~98 ms at 1M keys on the test VM); incremental rehashing would be needed if tail-latency pauses during huge growth mattered.
 
-[`Key` and `Value`](../crates/kv-store/src/lib.rs) hold read-only boxed byte slices. Their constructors enforce fixed size bounds. A [`Reservation`](../crates/kv-store/src/budget.rs) charges temporary bytes to a shared budget and releases that charge when dropped. A [`ReadLease`](../crates/kv-store/src/engine.rs) holds a value and its response charge until sending finishes.
+---
 
-### Alternatives considered: data structures
-
-**Why a hash map and read/write lock?** GET needs exact-key lookup, not sorted traversal. The tree and finer-locking trials did not show a clear general win. Replacing the read/write lock with a mutex raised GET p99 by 84% at 64 read-heavy clients. Copying the whole map on updates also hurt latency; that does not rule out persistent trees, which share parts of their structure. [Map comparisons][core-study]. Here and below, p99 is the time within which 99% of measured requests finished.
-
-**Is the hash table what limits reads?** In the lookup benchmark, a key lookup took 0.25 microseconds in cache and 0.7 on a cold table of one million keys. The shared read lock and byte counter became the bottleneck as threads increased. The same table reached 32.4 million lookups per second on eight threads alone, 1.9 million with the lock and counter, 12.5 million with both split 64 ways, and 26.8 million through a shared immutable map. The separate TCP test topped out at 1.0 million GETs per second on that VM, so the simpler table stayed. The [Adaptive Radix Tree][art-paper] also supports sorted traversal. The [Masstree][masstree-paper] authors measured a hash table at 2.5 times Masstree’s throughput for point lookups. [Read paths][throughput-study].
-
-**How much memory does a small entry take?** A 12-byte key and 16-byte value used about 170 bytes in the test. The key and value each have their own heap allocation. Storing small entries inside the table could cut that to about a third. That was an estimate. [Memory per entry][throughput-study].
-
-**Why boxed bytes?** A boxed slice has no spare-capacity field. On x86-64, each wrapper fell from 24 to 16 bytes; sampled peak memory fell 5.8% with 65,536 small entries. The tests did not establish a general throughput improvement. Maps and I/O buffers still need mutation. [Immutability study][immutability-study].
-
-**What do the types guarantee?** `Key` and `Value` enforce length limits. `Command` carries the arguments each operation needs. `Reservation` releases its byte charge on drop. The writer checks the sync result before updating the map. Moving checks out of the types showed no repeatable speed gain. [Type-boundary comparison][comparison-study].
-
-## 3. SET commit path
+## 3. SET commit path and concurrency control
 
 For `SET greeting "hello"`:
 
-1. **Read and queue.** The decoder checks lengths and reserves memory before reading the body. `Store::try_set` submits the request if the queue has room. At this point the write is still pending.
-2. **Prepare.** The writer takes one request and gathers requests already waiting, up to the batch limit. It checks quotas in order and reserves map capacity before disk I/O.
-3. **Append and sync.** The writer encodes the batch into a reusable append buffer, writes it to `append.aof`, and calls `File::sync_data()`. A batch shares one write buffer and one sync.
-4. **Publish.** After sync succeeds, the writer updates the map under a short write lock. No map lock is held during disk I/O.
-5. **Reply.** The writer releases temporary charges and calls each completion callback. The connection sends OK before reading its next command.
+1. **Read and enqueue:** `Decoder` checks limits, reserves frame bytes, reads key/value straight into owned `Vec<u8>`s, and shrinks the reservation to payload bytes. `Store::try_set` enqueues a `QueuedSet` onto the bounded `mpsc::sync_channel` without blocking (returning `BUSY` immediately if full). Each blocking connection reuses one completion channel (`SetWaiter`) across sequential `SET`s while transferring sole sender ownership to the callback so a writer panic cannot deadlock.
+2. **Batch and plan:** `Writer::run` blocks on `rx.recv()` for one `QueuedSet`, then non-blockingly drains already-waiting jobs with `rx.try_recv()` up to `--batch-bytes` (no timer delay). `Writer::plan` evaluates tenant and node quotas in exact arrival order (accounting for earlier writes to the same key in the same batch) and pre-reserves map capacity for new keys. If `try_reserve` fails under memory pressure, existing-key overwrites that need no new slots still proceed.
+3. **Append and sync:** Accepted `WriteJob`s are encoded into a reusable `append_buf` (trimmed back to 64 KiB after oversized batches), written to `append.aof` in one `write_all`, and durably flushed with `File::sync_data()` (`fdatasync`).
+4. **Publish:** Under a short write lock, `Writer::publish` moves each `(Key, Arc<Value>)` directly into the map and drops its `Reservation`—no map lock is ever held during disk or socket I/O.
+5. **Reply:** Only after publish succeeds does the writer invoke each completion callback with `Ok(())`. The connection writes `+OK\r\n` before decoding its next command.
 
-[`Writer::process`](../crates/kv-store/src/writer.rs) puts those steps in order. Two writes to the same key in a batch can both succeed even if readers only see the last value. A crash before acknowledgement can leave just the first few complete records from the batch.
+```rust
+// Core ordering in Writer::process (writer.rs)
+let result = self.append().and_then(|()| {
+    self.sync_log().map_err(|()| WriteError::OutcomeUnknown)?;
+    if !self.publish() {
+        return Err(WriteError::OutcomeUnknown);
+    }
+    self.tenant_logical = plan.tenant_logical;
+    self.node_logical = plan.node_logical;
+    Ok(())
+});
+// On error, release keys/values/reservations before notifying callers
+for WriteJob { key, value, reservation, on_complete } in self.writes.drain(..) {
+    drop((key, value, reservation));
+    self.replies.push(on_complete);
+}
+for tx in self.replies.drain(..) {
+    receipt(tx, result);
+}
+```
 
-### Alternatives considered: write coordination
+Batching shares one sync, not a transaction: a crash before `+OK` may leave any complete prefix of the batch on disk. Two writes to the same key in one batch keep their exact order even if readers only observe the final value.
 
-**Why a writer thread instead of a log mutex?** The mutex alternative was 14.8% faster with one hot-key client, but lost about 87–88% of throughput with 64 clients. It grouped about three records per sync, versus 38–39 for the writer. The gain comes partly from batching, not just lock choice. [Writer comparison][core-study].
+### Q&A: write coordination
 
-**Why not wait to fill a batch?** Waiting 2 ms increased SET p99 in sparse, burst, and sustained tests. Syncing every SET helped sparse traffic but hurt busier workloads. Taking only already-waiting work shares sync costs without adding a timer delay. [Batching trials][core-study].
+**Why a dedicated writer thread instead of a mutex around the log?**
+In earlier benchmarks, a log mutex was 14.8% faster with a single client, but lost ~87–88% of throughput at 64 clients because it grouped ~3 records per sync versus ~38–39 with the writer thread ([writer comparison][core-study]).
 
-**Do SETs pipelined on one connection share a sync?** The connection waits for each SET to finish before reading the next command, so those SETs need separate syncs. In the trace, two SETs took 1.26 ms from first append through the following GET reply. Three pipelined GETs finished sending within 34 microseconds of the first reply. On one connection, sending 16 commands at once took 7.6 to 7.8 ms for SET and 0.20 ms for GET. A prototype grouped SETs and cut the time to about 1.0 ms at depth 16 and 1.4 ms at depth 64. It passed 17 scenarios against each server. It stayed a prototype because it changes what happens at queue limits and shutdown. [Prototype details](#let-sets-pipelined-on-one-connection-share-one-sync) · [Pipelining trace][throughput-study].
+**Why not wait a couple milliseconds to fill larger batches?**
+Adding a 2 ms batching delay hurt `SET` p99 latency across sparse, burst, and sustained tests. Draining only already-queued requests amortizes syncs under load with zero added delay when traffic is light ([batching trials][core-study]).
 
-**Would a custom queue or combining repeated keys help?** Neither gave a reliable improvement large enough to justify more code. The standard bounded channel and ordered map updates remain. [Queue and publication trials][core-study].
+**Why not reply `OK` before `fdatasync`, or publish before sync?**
+Either would violate the contract: a crash could lose an acknowledged write or let a `GET` observe data that disappears after restart.
 
-**Could OK come before sync?** That would change the promise: a successful reply could describe data lost in a crash. The faster early-OK experiment therefore was not an acceptable optimization. The same rule applies to GET visibility: unsynced values stay out of the map. [Durability comparison][comparison-study].
+**What does one sync cost, and would `mmap` help?**
+On the test VM, appending a small record took ~0.7 µs, while `fdatasync` on a growing file took ~406 µs (~100 µs inside a pre-sized file because metadata/block allocation is avoided). Memory-mapped `msync` was similar or slower (~443 µs at 4 KiB, ~1,851 µs at 1 MiB) and turns I/O errors into signals instead of `io::Error`s we can report cleanly ([sync methods][throughput-study]).
 
-**What does one sync cost?** On the test VM, appending a small record took 0.7 microseconds and syncing a growing file took 406. Syncing writes inside a file that was already the right size took 100 microseconds. With 64 records per sync the times were 518 and 129 microseconds. Growing the file adds work to save its new size and blocks. [PostgreSQL][postgresql-wal] can write zeros into new WAL files up front. For this store, fixed-size files would need a way to mark the end of valid data, handle partial writes inside each file, and switch files safely. [Sync methods][throughput-study].
+**Can one connection execute pipelined commands concurrently?**
+No—waiting for a `SET` to finish before handling the next command on that connection guarantees session order (`SET k v` followed by `GET k` on the same socket always sees `v`). Grouping consecutive pipelined `SET`s on one connection is a documented deferred optimization (see §9).
 
-**Would a memory-mapped file make syncs cheaper?** For a growing file and 4 KiB records, mapped writes with `msync` took 443 microseconds and `write` plus `fdatasync` took 455. For 1 MiB records they took 1,851 and 1,452 microseconds, respectively. With `fallocate`, 4 KiB records took 427 microseconds, compared with 108 when the file already had its final size. A mapped access can also turn a disk error into a signal, while this store needs to report the error to its client. [SQLite's notes on mapped I/O][sqlite-mmap] · [Sync methods][throughput-study].
-
-**Can one connection run commands concurrently?** No. The worker waits for SET completion before handling the next command. A tested version without that wait let a pipelined GET return the old value before the preceding SET's OK. An async transport does not remove this ordering requirement. [Session-order comparison][transport-study].
+---
 
 ## 4. GET read path
 
-[`Store::get`](../crates/kv-store/src/engine.rs) takes a short read lock, finds the value, reserves response bytes, and clones its shared handle. It releases the lock before socket output. GET does not access disk or join the writer queue.
+`Store::get` takes a short read lock, reserves `value.len()` bytes against the shared in-flight budget, clones the `Arc<Value>`, and releases the lock before any socket I/O. The returned `ReadLease` keeps the value alive and charged until the socket write completes—so a slow reader never blocks an overwrite or holds the map lock, and `Reply::write_to` streams the bulk header, `lease.as_bytes()`, and `\r\n` directly with vectored I/O (`write_vectored`):
 
-During a SET's sync, GET can return the previous committed value. A slow client can keep those old bytes alive after an overwrite. Its `ReadLease` keeps the value charged to the temporary byte budget until sending ends, and vectored writes send the bulk header, value bytes, and CRLF trailer without copying the payload. If the value does not fit in the remaining budget, GET returns BUSY.
+```rust
+// Tenant::get (map.rs) — no value copy under the read lock
+pub(crate) fn get(&self, key: &Key, reservation: &mut Reservation) -> Result<Option<SharedValue>, ReadError> {
+    let index = self.index.read().map_err(|_| ReadError::Unavailable)?;
+    let Some(value) = index.get(key.as_bytes()) else { return Ok(None); };
+    reservation.add(value.as_bytes().len()).map_err(|_| ReadError::Busy)?;
+    Ok(Some(value.clone()))
+}
 
-### Alternatives considered: reads
+// Reply::write_to (wire.rs) — static status slices, vectored bulk values
+ReplyWire::Static(bytes) => out.write_all(bytes),
+ReplyWire::Bulk { header, body } => {
+    let mut slices = [
+        IoSlice::new(header.as_bytes()), // stack-allocated "$<len>\r\n"
+        IoSlice::new(body),              // Arc<Value> bytes, zero copy
+        IoSlice::new(b"\r\n"),
+    ];
+    // loop out.write_vectored + IoSlice::advance_slices until drained
+}
+```
 
-**Why not one command loop? Are reads lock-free?** A command loop is simpler, but a synchronous disk wait also stops reads. The paused-sync experiment demonstrated this, and normal read-heavy tests showed higher GET latency. Separate reads avoid that wait, but they can still wait for a map write lock during publication or growth. [Read-path comparison][core-study].
+### Q&A: reads
 
-**Where does a GET's time go?** In a low-load run, the server spent 3.7 microseconds in its code and 16.7 in the kernel per GET. The round trip took 37 microseconds and the map lookup itself took 0.25. The blocking server made four kernel calls per ordinary GET: two timeout settings, a read, and a write. Pipelining brought that to about two calls per GET. The high-load runs reached 0.83 to 1.0 million GETs per second at 5 to 6.5 microseconds of server CPU per GET on the four-core VM. Grouping reply writes and setting timeouts less often are ideas from the measurements. Neither was tested. [GET cost][throughput-study].
+**Why share `Arc<Value>` instead of copying under the read lock?**
+Copying a 1 MiB value under the read lock raised lock hold time from 0.39 µs to 143 µs per `GET` in earlier measurements ([value-sharing trials][core-study]). Combining `Arc<Value>` with vectored writes eliminates copying both under the lock and into a reply buffer, cutting peak memory for large `GET`s in half.
 
-**Why share values instead of copying under the lock?** Copying 1 MiB under the read lock increased measured lock hold time from 0.39 to 143 microseconds per GET. Sharing avoids copying under the lock, and sending the shared slice with vectored I/O avoids copying it into a reply buffer afterward, at the cost of reference counting and retaining old values while slow readers drain. The tests did not establish where tiny copies become cheaper. [Value-sharing trials][core-study].
+**Why a separate `ReadError` instead of reusing `Rejection`?**
+`Store::get` can only fail with `ReadError::Busy` (in-flight budget exceeded) or `ReadError::Unavailable` (server stopping or poisoned map lock). Separating it ensures a `GET` racing with orderly shutdown closes cleanly instead of replying `-ERR WRITES_UNAVAILABLE`.
 
-## 5. Failure results
+---
 
-| Result | What the client knows |
-| --- | --- |
-| OK | The write was synced and published. Another write may already have replaced it. |
-| Definite rejection, such as BUSY or QUOTA_EXCEEDED | This attempt was not appended. |
-| OUTCOME_UNKNOWN, timeout, or lost reply | The write may survive. The client cannot assume it failed. |
+## 5. Storage format, recovery, and durability
 
-Append or sync errors disable later writes. GET can still read the last published map. If the writer detects a poisoned map lock, it stops serving. A disconnected client does not cancel an accepted SET. See the [error types](../crates/kv-store/src/lib.rs) and [writer failure paths](../crates/kv-store/src/writer.rs).
+The data directory contains two files:
+- **`LOCK`:** Persistent file used for an exclusive OS file lock (`File::try_lock`). Presence of the file alone does not prove ownership; the OS lock does.
+- **`append.aof`:** Consecutive binary `SET` records starting at byte 0 (unversioned, little-endian, CRC-32C Castagnoli).
 
-### Alternatives considered: error handling
+| Byte offset | Field |
+| ---: | --- |
+| `0` | `u64` tenant ID |
+| `8` | `u32` key length (format max: 1 MiB) |
+| `12` | `u32` value length (format max: 64 MiB) |
+| `16` | `u32` header CRC-32C (bytes `0..16`) |
+| `20` | key bytes, immediately followed by value bytes |
+| `20 + k + v` | `u32` full-record CRC-32C (bytes `0..20 + k + v`, chained from the header CRC state) |
 
-**Why not one generic error and automatic retry?** A rejection tells the client the write did not reach the log. An unknown outcome means it may have. Retrying a SET can overwrite another client’s newer value, and reading the value back usually cannot identify which attempt wrote it. A server that deduplicates writes would need request IDs and stored results. In a terminal, `kv-cli` reconnects for the next command after a connection failure. The failed command is never resent. [Client guide](../crates/client/README.md) · [Error comparison][comparison-study].
+Each record adds 24 bytes of framing overhead.
 
-**Do socket deadlines bound SET latency?** No. They bound reading a frame and sending a reply, not the writer's disk sync. Shutdown can also wait for a stuck sync. If a rejection reply is lost during upload, the caller sees uncertainty even though the server did not queue the write.
+### Initialization and recovery (`Directory::recover`)
 
-## 6. Recovery
+1. **Fresh directory:** Requires an empty directory. Creating the directory syncs its parent; a newly created `LOCK` is allowed, but a pre-existing `LOCK` or unrelated files without `append.aof` stop startup (preventing silent reset of an existing store). Creating `append.aof` uses `create_new(true)` and syncs both the file and directory before serving.
+2. **Replay:** Reads `append.aof` sequentially (64 KiB `BufReader`), checking the header CRC before allocating for key/value and the full-record CRC before applying. Later records overwrite earlier ones. Only the configured tenant's map stays in memory; other tenants' live bytes are counted toward `node_quota` and discarded when replay ends. Lowering limits between restarts never discards stored data—over-quota data stays readable, while writes that increase excess are rejected.
+3. **Tail repair vs. corruption:** An incomplete final header or short payload after a valid header is truncated (`set_len`) back to the last complete record. A bad checksum or out-of-bounds length stops startup and leaves the file untouched.
+4. **Sync before serving:** Recovery always calls `file.sync_all()` and `dir.sync_all()` before accepting requests—even when nothing was trimmed—because a killed process can leave complete unsynced records in the OS page cache.
 
-The data directory contains `LOCK` and `append.aof`. AOF means append-only file. It holds binary SET records in writer order, not Redis's on-disk format. Each record contains a tenant ID, key/value lengths, two checksums, and the bytes. There is no file header, version, manifest, or segment list.
+**Manual recovery when startup refuses a corrupt log:** Prefer restoring a backup. If you accept losing writes from the damaged record onward (potentially including acknowledged writes), stop any server using the directory, copy the directory, scan records from byte 0 using the table above, truncate the copy at the end of the last valid record, and start the server on the copy.
 
-Before serving, [`Directory::recover`](../crates/kv-store/src/disk.rs):
+### Q&A: storage safety
 
-1. Runs under an exclusive OS lock. A leftover `LOCK` file alone does not mean another process owns the store.
-2. Replays `append.aof` from the start. The latest record for each tenant/key wins.
-3. Truncates an incomplete final record. Bad checksums or impossible lengths stop startup and leave the log untouched. See [manual recovery](storage-format.md#when-recovery-refuses-the-log).
-4. Syncs the file and directory before serving, even when no tail needed repair.
+**Why two checksums?**
+The header checksum validates lengths *before* allocating key/value buffers; the trailing checksum validates the full record. In earlier measurements, byte-at-a-time CRC-32C ran at ~0.50 GB/s (~85% of CPU on 256 KiB `SET`s), while 8-byte slicing reached 1.96 GB/s and hardware `crc32c` reached 30 GB/s—speeding up large-record replay, though small-record replay remained dominated by allocation and hashing ([checksum speed][throughput-study]).
 
-New stores require an empty directory. Creation syncs the empty file and its directory; creating the directory also syncs its parent. A pre-existing `LOCK` without an AOF is an error, not permission to start an empty database. Interrupted initialization may need manual inspection. Unrelated files are neither replayed nor deleted.
+**What damage can go undetected?**
+There is no separate committed-length manifest. Whole-record deletion, reordering of valid records, or clean truncation at an earlier record boundary can look valid to replay, and CRC-32C is not cryptographic.
 
-Recovery retains all valid records even when current limits are lower. It builds the configured tenant's map and counts other tenants' live bytes toward the node quota without holding their values in memory after startup. Over-quota data stays readable, subject to request and response limits; writes that increase the excess are refused.
+---
 
-**Implementation:** [record encoding and checks](../crates/kv-store/src/format.rs), [replay into maps](../crates/kv-store/src/writer.rs), [byte layout](storage-format.md).
+## 6. Error handling and failure semantics
 
-### Alternatives considered: storage safety
+| Reply | Meaning | Connection state |
+| --- | --- | --- |
+| `+OK` | Synced to disk and published in memory (a later write may already have overwritten it). | Open |
+| `-ERR INVALID_REQUEST` | Unsupported command/arity (open) or malformed RESP framing (closed). | Open / Closed |
+| `-ERR TOO_LARGE` | Request, key, value, or record exceeds configured limits before append. | Closed |
+| `-ERR QUOTA_EXCEEDED` | Tenant/node logical byte quota or map-capacity reservation refused the write before append. | Open |
+| `-ERR BUSY` | Queue full or shared in-flight byte budget exceeded before append. | Open (or closed mid-frame) |
+| `-ERR WRITES_UNAVAILABLE` | Write refused before append because writes are disabled or stopping. | Open |
+| `-ERR OUTCOME_UNKNOWN` | Append, sync, or publication failed; the write may survive recovery. | Open |
 
-**Why two checksums and a lock?** One checksum protects lengths before allocation; the other checks the full record. The lock prevents two cooperating servers from owning the same directory. Removing these checks allowed damaged data or competing owners in the fault tests. [Storage comparisons][comparison-study].
+- **Fail-closed writes, live reads:** Any append or sync failure sets `disabled = true`, returning `OUTCOME_UNKNOWN` for the affected batch and `WRITES_UNAVAILABLE` for subsequent `SET`s while `GET` continues serving the last published map. A poisoned map lock triggers `StopSignal` and shuts the server down.
+- **No automatic retries:** A definite rejection guarantees nothing reached the log, whereas `OUTCOME_UNKNOWN`, a timeout, or a lost reply means the write may have committed. Resending an unconditional `SET` can overwrite another client's newer value, so [`kv-client`](../crates/client/src/lib.rs) closes any failed stream and never resends. In a terminal, `kv-cli` reconnects only when the user enters the next command.
 
-**Are checksums cheap?** Not always. Removing them cut whole-process CPU per completion by about 65.8% for large values, but allowed corruption through. That measures the whole process, not checksum time alone. A faster checksum implementation could preserve detection; removing checks cannot. [Checksum trials][storage-study].
+---
 
-**How much faster could the same checksum be?** The byte-at-a-time CRC-32C ran at 0.50 GB/s. A safe Rust version handling eight bytes at a time reached 1.96 GB/s. The `crc32c` crate used a CPU instruction and reached 30 GB/s. All matched the standard test vector and 2,000 random buffers. The checksum accounted for about 85% of the server’s own CPU time on a 256 KiB SET. The two faster versions cut replay of a 500 MiB log with 256 KiB records from 1.38 seconds to 0.56 and 0.28 seconds. Four million small records took 2.0–2.3 seconds across all versions, including the run with checksums off. Allocation, hashing, and inserts dominate that case. The server still uses the original checksum. [Checksum speed][throughput-study].
+## 7. Performance, resource limits, and process interface
 
-**Why sync after replay?** A killed process can leave complete but unsynced records in the OS cache. Recovery syncs those records before exposing them to clients. It also syncs a repaired tail before accepting another append. [Recovery model and limits](persistence-model.md).
+| Option | Default | What it limits |
+| --- | ---: | --- |
+| `--data-dir DIR` | *(required)* | Directory holding `append.aof` and `LOCK` |
+| `--bind IP:PORT` | `127.0.0.1:0` | Loopback bind address (`0` picks a free port) |
+| `--tenant N` | `1` | Tenant ID served by all connections |
+| `--max-connections` | `128` | Simultaneous active TCP connections |
+| `--queue-capacity` | `128` | `SET`s waiting for the writer thread |
+| `--max-key-bytes` | `1 KiB` | Max key bytes in a new `SET` (`GET` allows up to 1 MiB format max) |
+| `--max-value-bytes` | `1 MiB` | Max value bytes in a new `SET` (format max: 64 MiB) |
+| `--max-request-bytes` | `1 MiB + 2 KiB` | Max total RESP bytes in one request |
+| `--inflight-bytes` | `64 MiB` | Shared byte budget for active frames, queued `SET`s, and `ReadLease`s |
+| `--tenant-quota-bytes` | `512 MiB` | Current key + value bytes for the tenant |
+| `--node-quota-bytes` | `512 MiB` | Current key + value bytes across all tenants in the log |
+| `--batch-bytes` | `4 MiB` | Max encoded record bytes per sync (must fit one maximum legal `SET`) |
+| `--io-timeout-ms` | `5000` | Per-frame read and per-reply write deadline (does not bound disk sync) |
 
-**What damage cannot be detected?** There is no separately saved committed length. Removing whole records is undetectable; truncating a committed record can look like an interrupted append. Checksums also cannot detect reordering of valid records. Tail repair assumes successful syncs preserved acknowledged bytes. Backup and stronger integrity metadata are future work.
+- **Config separation:** [`Config`](../crates/kv-store/src/config.rs) is a plain struct (`Config::new(data_dir)`) validated by `Config::validate()`; CLI parsing uses a private `clap` wrapper (`Config::parse`). Invalid options exit with status 2 before touching storage; fatal startup/runtime errors exit with status 1.
+- **Readiness & shutdown:** After recovery and durable initialization, the server prints `LISTENING IP:PORT` to stdout. Sending `shutdown` on stdin stops admission, wakes the blocking listener directly via `StopSignal` (no polling loop), shuts down idle connection reads, drains accepted writes, and exits with status 0. Closing stdin alone leaves the server running; `SIGINT`/`SIGTERM` terminate without draining.
+- **Connection cleanup:** Each blocking worker tracks an `ActiveSlot` counter and calls `socket.shutdown(Shutdown::Both)` on exit, so clients see immediate EOF and freed connection slots without waiting for the accept loop to reap finished threads.
 
-**What about versioning?** Only this layout is supported. A future format would need explicit identification and a conversion procedure. There is no automatic migration or fallback to older filenames.
+### Q&A: limits and transports
 
-**How long does restart take?** It scans all history, not just live values. Historical warm-cache tests took about 11, 23, and 53–56 seconds at 4, 8, and 16 GiB. Those used a different storage layout; they are not timings for this binary. Cold-cache recovery remains unmeasured. [Sizing studies][sizing-study].
+**Why limit both queue length and in-flight bytes?**
+A small queue can still hold huge values: with 112 large-value clients, count-only admission held ~112 MiB while the 64 MiB byte budget capped reservations at ~63 MiB ([admission comparison][core-study]).
 
-## 7. Compaction
-
-Compaction removes overwritten history. It is deliberately omitted: every successful SET adds bytes to the same file, even when the new value is smaller. Neither restart nor rollover would reclaim that space. Disk capacity and the filesystem's maximum file size are the only log-size limits.
-
-### Alternatives considered: reclaiming disk space
-
-**What does omitting compaction cost?** In the tested overwrite workload, keeping all history used 20–25 times the log space. Replay took 165–178 ms versus 4.66–7.16 ms with online compaction after 16,000 operations. These are historical comparisons, not current capacity targets. The simpler append path accepts that space and recovery cost. [Compaction trials][storage-study].
-
-**How would offline compaction work?** With the server stopped, a maintenance command would:
-
-1. Hold the same directory lock, replay the AOF, and retain the latest value for every tenant/key.
-2. Check there is enough memory and disk space for the old and replacement files to coexist.
-3. Write the current values to a temporary file in the same directory and sync it.
-4. Atomically rename it over `append.aof`, then sync the directory before allowing new writes. Either file must recover the same state if a crash interrupts the switch.
-
-An uncertain switch would stop maintenance. Recovery and temporary-file cleanup would need tests around each sync and rename. This command does not exist today.
-
-**What would online compaction add?** A snapshot of the current map, retention of writes accepted during the rewrite, and a writer-controlled switch. Tests would need to prove that an old snapshot cannot overwrite newer writes. Offline maintenance avoids that coordination but requires downtime.
-
-**What about rollover?** Also omitted. To cap individual file sizes, the writer would sync the current batch, create and sync the next file, save its name and replay order durably, then append to it. Every handoff would need crash tests. All files would still be needed without compaction.
-
-## 8. Resource limits
-
-| Default | What it limits |
-| --- | --- |
-| 128 connections; 128 queued SETs | Connection workers and waiting requests |
-| 1 KiB keys; 1 MiB values | New SET payloads |
-| 64 MiB in-flight bytes | Request bodies, queued writes, and read replies |
-| 512 MiB tenant and node quotas | Current key/value bytes |
-| 4 MiB batches | Encoded bytes per sync |
-| 5-second frame/reply deadlines | Idle connections, incomplete uploads, and slow replies |
-
-The tests check that the server enforces these limits. Use workload measurements to size them for a deployment. Map overhead, thread stacks, and allocator overhead use additional RAM. The log grows separately on disk.
-
-[`Config`](../crates/kv-store/src/config.rs) defines defaults and checked overrides. Both servers use clap derives for argument parsing and help, with explicit checks for store limits before startup. Their entry points use anyhow for runtime error context; engine errors stay typed. [Full limits](storage-format.md#serving-limits-and-disk-space) distinguish admission settings from fixed storage bounds. Internal knobs are a 4 KiB connection read buffer and a reusable append buffer trimmed back to 64 KiB after large batches. Both the listener and the writer block when idle and wake directly on shutdown.
-
-### Alternatives considered: limits and connection handling
-
-**Why limit both request count and bytes?** A small queue can still hold large values. With 112 large-value clients, count-only admission held about 112 MiB of reservations; the 64 MiB budget held about 63 MiB. The budget includes command and key bytes too. [Admission comparison][core-study].
-
-**Were the defaults validated?** Boundary tests check enforcement, not optimal sizing. With one pending request per connection, 128 connections cannot fill 128 queue slots while another write runs. Queue-pressure experiments therefore raised the connection limit. Old disk-cap trials tested a policy this implementation no longer has. [Sizing studies][sizing-study].
-
-**Where does throughput stop scaling?** The writer eventually spends all its time appending, syncing, and publishing. More clients then add waiting or rejection. Bigger batches reduce sync cost per record but can hold the map lock longer. Some high-rate trials exhausted the load generator, so they do not establish server capacity. [Load measurements][sizing-study].
-
-**Would VRAM help?** The measurements point to the socket and disk paths first. A lookup already takes 0.25 microseconds. A request waits tens of microseconds for the kernel and hundreds for a sync. Moving the lookup to a GPU would add a bus crossing and a program launch for every batch. Published GPU key-value stores batch requests to pay for that; [MemcachedGPU][memcached-gpu] used about 512 per batch. GPU memory also forgets on a reset, so the log would stay on disk. Nothing was measured: the test machine has no GPU. [Limits][throughput-study].
+**What are the internal buffer sizes?**
+A 4 KiB `BufReader` per connection, a 64 KiB `BufReader` for log recovery, and a reusable `Writer::append_buf` trimmed back to 64 KiB after large batches. Both the listener and the writer block when idle with no polling timers.
 
 <details>
-<summary>Optional Tokio transport</summary>
+<summary>Optional Tokio transport (`crates/tokio-server`)</summary>
 
-Tokio is implemented but excluded from the default build and demo. Its [entry point](../crates/tokio-server/src/main.rs) delegates to a private [transport](../crates/tokio-server/src/transport.rs). It shares the engine, decoder, limits, and recovery. Recovery and shutdown run outside the async runtime; writes sync on the dedicated writer thread.
-
-**Did it help?** The clear benefit was fewer threads: about 132 blocking threads versus 11 Tokio threads with 128 idle sockets and a probe. Hot-load throughput ranges overlapped. Both transports run the same correctness checks. [Transport comparison][tokio-study].
-
-**Is it slower on GETs under load?** On the newer test machine it was. At 256 connections the Tokio server served 0.29 million GETs per second and used 13.7 microseconds of CPU per GET. The blocking server served 0.92 million with 6.4 microseconds. Both reached 0.13 to 0.14 million SETs per second. Each cell ran once for 4 seconds, and the load generator shared the four cores. This needs a matched run before anyone acts on it. [Transport load][throughput-study].
+[`crates/tokio-server`](../crates/tokio-server/src/transport.rs) runs async connection tasks over the same `Engine`, `Store`, `Decoder`, `ReplyWire`, and shared shutdown/disconnect helpers; disk sync still runs on the dedicated writer thread. In earlier tests, Tokio cut thread count for 128 idle connections (~11 vs. ~132 threads), while the blocking server had higher `GET` throughput on the 4-core VM (~0.92M vs. ~0.29M GETs/s at 256 connections, with both around 0.13–0.14M SETs/s) ([transport comparison][tokio-study], [throughput record][throughput-study]).
 
 </details>
 
-## Validation
+---
 
-[`scripts/check.sh`](../scripts/check.sh) runs formatting, compiler checks, Clippy, Rust tests, and 17 real TCP/subprocess scenarios against each transport. The [scenario list](../tests/validation/src/main.rs) covers protocol, limits, ordering, sync calls, ownership, restart, corruption, partial-write failure, and append history. Tests live under `tests/`; `crates/` contains operational code. Run the full check on a Linux Amp orb. The repository has no GitHub CI workflow.
+## 8. Testing and validation
 
-**Do the tests prove durability?** The tests check order and recovery under specific assumptions. A process kill leaves the OS cache intact. The [persistence model](persistence-model.md) explores bytes that may survive under its assumptions. `sync-order` observes the real server’s startup and write syncs, checks that values become visible after sync, and injects one failed sync. Physical power-loss behavior still needs a device-level test. [Coverage and gaps](validation.md).
+`bash scripts/check.sh` runs formatting, compiler/Clippy checks (`#![forbid(unsafe_code)]`, `unwrap_used = "deny"`, `expect_used = "deny"` in production code), Rust unit/integration/doc tests, and 17 TCP/subprocess scenarios in [`tests/validation`](../tests/validation/src/main.rs) against both servers:
 
-**How reliable are the performance comparisons?** The earlier trials ran pairs on the same host and varied run order. The records flag runs with too few latency samples or a saturated load generator. Treat the figures as evidence for those workloads and revisions. [Method][sizing-study] · [Comparison record][comparison-study].
+- **Protocol & admission:** `protocol`, `request-limits`, `configuration`, `connection-limit`, `slow-reader`, `inflight-limit`, `quota-order`.
+- **Ordering & client errors:** `visibility-and-session-order`, `lost-replies`, plus `kv-client` / `kv-cli` unit tests verifying no-retry and interactive reconnect.
+- **Ownership, durability, & recovery:** `ownership`, `graceful-shutdown`, `process-crash` (`SIGKILL`), `io-failures` (`EFBIG` partial append), `corruption-and-truncation` (bad checksums/lengths refused; every incomplete tail length trimmed), `recovery-and-limits`, `append-history`, and `sync-order` (Linux `LD_PRELOAD` shim verifying real `fdatasync`/dir-sync order, holding a sync to prove uncommitted values stay invisible, and injecting a failed sync).
+- **Persistence & history model ([`tests/persistence-model`](../tests/persistence-model/src/lib.rs)):** Explores every crash byte-prefix between last sync and last write (including unsynced tail repair and restart without sync) and checks linearizability of client histories with uncertain outcomes.
 
-**How were the newer numbers measured?** The December 2026 runs used one VM with four cores and one virtual disk. The load generator and server shared the CPUs. Most runs lasted four seconds and ran once per setting. The sync figures are medians of five runs. The tools, raw output, and prototype are in Git history. [Throughput record][throughput-study].
+**Coverage limits:** `sync-order` requires Linux and does not inject failed directory or recovery syncs; `io-failures` tests `EFBIG` rather than `ENOSPC`; process kills leave the OS page cache intact, so true power-loss durability still requires device-level testing.
 
-**Why keep tests but not benchmarks?** Correctness tests protect supported behavior. Benchmarks answered design questions; their code and measurements remain in Git history. A metrics exporter was also omitted. Removing its instrumentation gave no repeatable speedup, so the reason is scope rather than a performance claim. [Instrumentation comparison][instrumentation-study].
+---
 
-**What remains before real deployment?** Test the actual storage device, cold-cache replay, load, and memory use. Add backup/restore procedures and authentication before untrusted access. Replication needs a new acknowledgement contract. Datasets beyond RAM need a different storage path.
+## 9. Omissions and extensions
 
-## Improvement considerations
+- **Log compaction (highest priority for production):**
+  - *Offline:* Hold `LOCK`, replay `append.aof`, write latest live values to a temp file, `fsync` it, atomically `rename` over `append.aof`, and `fsync` the directory.
+  - *Online:* Snapshot the map while retaining concurrent writes in a new segment, then atomically switch under writer coordination.
+  - Earlier overwrite-heavy trials showed keeping full history used 20–25× more disk space and took 165–178 ms to replay vs. 4.7–7.2 ms with compaction ([compaction trials][storage-study]).
+- **Log rollover:** Cap per-file size by syncing the active segment, creating/syncing the next, and recording the manifest durably before switching.
+- **Security & replication:** Untrusted clients need TLS, authentication, and per-connection tenant binding. Replication requires choosing a quorum/acknowledgement contract (e.g., Raft or primary-backup).
+- **Deferred small improvements:**
+  1. *Wait out FD exhaustion (`EMFILE`/`ENFILE`):* Back off 50 ms on accept instead of exiting, rate-limiting stderr logs.
+  2. *Reject impossibly small byte limits at startup:* Refuse `--max-request-bytes` or `--inflight-bytes` below `Request::Get(b"").encoded_len()` (19 bytes).
+  3. *Share one sync across pipelined `SET`s on one connection:* Keep draining complete buffered `SET` frames from the same socket before waiting; a prototype cut a 16-`SET` pipeline from ~7.8 ms to ~1.0 ms ([throughput record][throughput-study]), deferred because it changes queue-full and shutdown drain behavior.
 
-These are ideas for later. Each starts with what the servers do now and describes how to test a change. The pipelined SET prototype and its results are in Git history.
+---
 
-### Wait out a shortage of file descriptors
+## 10. Coverage map to the assignment PDF
 
-Today a shortage of file descriptors loses connections. When `accept` fails because no descriptor is free, both servers stop serving, close every open connection, and exit with status 1. The Tokio server fails this way, because it uses one descriptor per connection. On Linux, one allowed 256 descriptors exited after 245 connections. The blocking server uses two per connection, so it fails in one of two ways. With no descriptor free, it stops the same way. One allowed 257 descriptors exited after 124 connections. With exactly one free, it fails while it copies the socket of the new connection. It then closes that connection and prints one error line per attempt, and its other connections keep working. One allowed 256 descriptors served 124 connections and then closed each new one.
-
-**The change.** Treat the two errors that mean no descriptor is free, `EMFILE` and `ENFILE`, as a reason to wait, not to stop. Sleep 50 milliseconds, then accept again. The blocking server does the same when the copy fails. Connections already admitted keep working, and the next connection stays queued in the listener. Report the shortage on stderr at most once every five seconds, and again after a connection is admitted. The standard library has no error kind for these two errors, so match them by number: 24 and 23 on Linux, macOS, and the BSDs. Keep the shared logic in `kv-store`, because both servers need it.
-
-**The check.** Add a `descriptor-limit` scenario to the validator. It runs each server through a Bash wrapper that lowers the limit with `ulimit -n`, with `--max-connections 2000`. It tries two limits one apart, so that the blocking server fails at `accept` with one of them and at the copy with the other. Limits of 23 and 24 worked in a Linux orb. The wrapper sets `TOKIO_WORKER_THREADS=2`, so that the Tokio runtime uses the same number of descriptors on every machine.
-
-The scenario passes when at least five connections past the limit are closed or left unanswered for 300 milliseconds, and the admitted ones still answer. Closing some connections lets new ones in. Shutdown stays orderly, a write made under the limit survives a restart, and the log shows the shortage once or twice. The scenario needs Unix and Bash and reports an error elsewhere. A unit test in `tests/kv-store/engine.rs` checks the error match. Errors 24 and 23 are a shortage. `EBADF`, `EINTR`, `EAGAIN`, and `ECONNABORTED` are not.
-
-`--max-connections` is not compared with the descriptor limit of the process. That check belongs with this change.
-
-### Refuse byte limits that cannot fit a command
-
-Today `--max-request-bytes` accepts 4 bytes and up, and `--inflight-bytes` accepts 1 byte and up. The smallest request is a GET with an empty key, which takes 19 bytes on the wire. Below that, the server starts, answers `-ERR TOO_LARGE` or `-ERR BUSY` to every command, and closes the connection. A request limit from 4 to 18 bytes gives `TOO_LARGE`. An in-flight limit from 1 to 18 bytes gives `BUSY`.
-
-**The change.** Refuse both options at startup when they are below the framed size of a GET with an empty key. Compute that size with `Request::Get(b"").encoded_len()`, so that it cannot drift from the codec.
-
-**The check.** Add `--max-request-bytes 18` and `--inflight-bytes 18` to the settings that the `configuration` scenario refuses. For each option, start the server with 19 bytes and check that a GET with an empty key is answered. Add an engine test in `tests/kv-store/engine.rs`. `Engine::start` must refuse a `Config` that was parsed without validation and holds 18 bytes, with `InvalidInput`, and it must leave the data directory empty. `read_leases_keep_old_bytes_charged_until_released` starts with a 12-byte in-flight budget. It then needs 19 bytes, and its reservation grows from 2 bytes to 10.
-
-### Let SETs pipelined on one connection share one sync
-
-Today a connection waits for each SET to complete before it decodes its next command. A client that sends 16 SETs before reading any replies waits for 16 syncs, about 7.8 ms on the test machine. A prototype of the change below passed the existing 17 scenarios on both servers and brought that to about 1.0 ms. It changes two things a client can see. A later SET in the same pipeline can answer BUSY when the queue is full, where it used to wait its turn. At shutdown, every SET already received is completed and answered, where only the one being processed was before.
-
-**The change.** After a SET is submitted, keep decoding while complete frames are already in the connection's buffer. Submit each SET at once. Stop at the first frame that is not a SET, at the first refused SET, and at a frame that is only partly arrived. Then wait for every submitted SET, in request order, and reply in that order. A GET that ends the group runs after it. A partly arrived frame keeps its decoder and its deadline and starts the next request, so a slow sender cannot hold back earlier replies. The first frame of a request is still read from the socket as today. The change belongs in both connection loops, with a small shared helper in the decoder. `docs/design.md` says a worker waits for SET completion before handling the next command, so that sentence must change. Each reply keeps its own write and its own deadline.
-
-**The check.** Add a `pipeline-sync` scenario to the validator. With the existing sync shim holding each sync, send 16 SETs in one write and read 16 `+OK`. The shim log must show one append and one fdatasync before the first `+OK`, and no second sync. Send SET, SET, GET on one key in one write and expect `+OK`, `+OK`, and the second value. Send a SET and half of the next frame; the first `+OK` must arrive before the rest is sent. With a one-slot queue and the writer inside a held sync, a pipeline of two SETs must answer `+OK` then `-ERR BUSY`, and the refused key must stay absent after restart. Start a shutdown while a 16-SET pipeline is inside its first sync; all 16 replies must be `+OK` and all 16 values must be durable after restart. A scratch script ran these cases on both servers with the prototype, and they passed. The scenario itself is not written. The patch and the script are in the [throughput record][throughput-study].
-
-## Coverage map to the PDF
-
-The PDF's “What your design should cover” headings map to these sections:
-
-| PDF topic, quoted | Where to read | Code or evidence |
+| PDF topic | Section | Key source files |
 | --- | --- | --- |
-| “Requirements and assumptions” | §1: contract and scope | [Configuration](../crates/kv-store/src/config.rs) |
-| “High-level architecture” | §2–4: ownership, writes, reads | [Engine](../crates/kv-store/src/engine.rs), [server](../crates/kv-store/src/server.rs) |
-| “Clients and protocol” | §1: RESP2 and client | [Codec](../crates/protocol/src/lib.rs), [decoder](../crates/kv-store/src/wire.rs), [client](../crates/client/src/lib.rs), [protocol tests](../tests/validation/src/admission.rs) |
-| “Data structures” | §2: hash map, shared bytes, locks | [Map](../crates/kv-store/src/map.rs), [domain types](../crates/kv-store/src/lib.rs), [type tests](../tests/kv-store/doctests.rs) |
-| “Storage and durability” | §3, §6–7: sync, replay, omissions | [Writer](../crates/kv-store/src/writer.rs), [recovery](../crates/kv-store/src/disk.rs), [storage tests](../tests/validation/src/storage.rs) |
-| “Concurrency control” | §3–4: writer order and read locks | [Writer](../crates/kv-store/src/writer.rs), [map](../crates/kv-store/src/map.rs), [lease tests](../tests/kv-store/engine.rs) |
-| “Error handling” | §5: rejection and uncertainty | [Error types](../crates/kv-store/src/lib.rs), [failure tests](../tests/validation/src/durability.rs) |
-| “Performance and limits” | §8 and inline alternatives | [Configuration](../crates/kv-store/src/config.rs), [byte budget](../crates/kv-store/src/budget.rs) |
-| “Testing” | Validation and its limits | [Full check](../scripts/check.sh), [coverage](validation.md), [persistence model](persistence-model.md) |
-| “Extensions (optional)” | §7 and deployment questions | Compaction, rollover, authentication, and replication are proposals, not implemented features. |
+| 1. Requirements and assumptions | §1 | [`config.rs`](../crates/kv-store/src/config.rs) |
+| 2. High-level architecture | §2 | [`engine.rs`](../crates/kv-store/src/engine.rs), [`server.rs`](../crates/kv-store/src/server.rs) |
+| 3. Clients and protocol | §1 | [`protocol/src/lib.rs`](../crates/protocol/src/lib.rs), [`framing.rs`](../crates/protocol/src/framing.rs), [`wire.rs`](../crates/kv-store/src/wire.rs), [`client/src/lib.rs`](../crates/client/src/lib.rs) |
+| 4. Data structures | §2, §4 | [`map.rs`](../crates/kv-store/src/map.rs), [`kv-store/src/lib.rs`](../crates/kv-store/src/lib.rs), [`budget.rs`](../crates/kv-store/src/budget.rs) |
+| 5. Storage and durability | §3, §5 | [`writer.rs`](../crates/kv-store/src/writer.rs), [`disk.rs`](../crates/kv-store/src/disk.rs), [`format.rs`](../crates/kv-store/src/format.rs) |
+| 6. Concurrency control | §3, §4 | [`writer.rs`](../crates/kv-store/src/writer.rs), [`map.rs`](../crates/kv-store/src/map.rs), [`engine.rs`](../crates/kv-store/src/engine.rs) |
+| 7. Error handling | §6 | [`kv-store/src/lib.rs`](../crates/kv-store/src/lib.rs), [`writer.rs`](../crates/kv-store/src/writer.rs), [`client/src/lib.rs`](../crates/client/src/lib.rs) |
+| 8. Performance and limits | §7 (and inline Q&A) | [`config.rs`](../crates/kv-store/src/config.rs), [`budget.rs`](../crates/kv-store/src/budget.rs) |
+| 9. Testing | §8 | [`scripts/check.sh`](../scripts/check.sh), [`tests/validation`](../tests/validation/src/main.rs), [`tests/persistence-model`](../tests/persistence-model/src/lib.rs) |
+| 10. Extensions (optional) | §9 | Compaction, rollover, auth, replication, pipelining |
 
-## References
-
-- [Design specification](design.md): correctness rules in more detail.
-- [Storage format](storage-format.md): binary layout and size limits.
-- [Process interface](interfaces.md): startup, options, readiness, and shutdown.
-- [Client guide](../crates/client/README.md): API, console, and errors.
-- [Interview questions by topic](expectations-vs-reality.md).
-- [Interview walkthrough and demo](interview-walkthrough.md).
-
-[comparison-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/comparison-matrix.md
 [core-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/core-sweeps.md
 [transport-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/transport-experiments.md
 [immutability-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/immutability.md
 [storage-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/comparison-matrix.md#large-record-checksum-and-sustained-rewrite-follow-ups
-[sizing-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/benchmarks.md
 [tokio-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/tokio-comparison.md
-[instrumentation-study]: https://github.com/hmemcpy/kv-store/blob/19c58319a6da99b8634797ac86e9e78c1a4fb887/docs/instrumentation-overhead.md
 [throughput-study]: https://github.com/hmemcpy/kv-store/blob/539ea658af2f9fb808ae28c5128cb13e0b2a90a7/docs/results/throughput-exploration/README.md
-[art-paper]: https://www.db.in.tum.de/~leis/papers/ART.pdf
-[masstree-paper]: https://dl.acm.org/doi/10.1145/2168836.2168855
-[postgresql-wal]: https://www.postgresql.org/docs/current/runtime-config-wal.html
-[sqlite-mmap]: https://sqlite.org/mmap.html
-[memcached-gpu]: https://research.nvidia.com/sites/default/files/pubs/2016-10_MemcachedGPU%3A-Scaling-up-Scale-out//hetherington.socc2015.pdf

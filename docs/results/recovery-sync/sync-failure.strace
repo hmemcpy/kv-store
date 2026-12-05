@@ -1,2 +1,0 @@
-46717 fsync(7</home/user/workspace/.amp/in/orb-backup/recovery-sync-evidence/sync-failure/segment-00000000000000000001.aof>) = -1 EIO (Input/output error) (INJECTED)
-46717 +++ exited with 1 +++
