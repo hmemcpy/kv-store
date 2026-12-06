@@ -107,6 +107,9 @@ Keys and values never change after creation. Dropping the unused `capacity` fiel
 **What happens when the hash map grows?**
 `Writer::plan` calls `try_reserve(new_keys)` under the write lock *before* disk I/O so publishing after sync cannot run out of memory. A resize can briefly pause readers (measured ~98 ms at 1M keys on the test VM). Incremental rehashing would be needed if pause spikes during huge growth mattered.
 
+**Why not use `DashMap` (or a sharded map) up front?**
+First, `std::collections::HashMap` provides fallible `try_reserve` before `fdatasync` so post-sync publish cannot fail with OOM (and can gracefully fall back to existing-key overwrites if memory is tight); `DashMap` does not expose per-shard fallible `try_reserve`. Second, loopback TCP saturated (~1M GETs/s) before the single `RwLock` did, and `Budget`'s shared `AtomicU64` would still contend next under heavy multi-core reads. Because the map is isolated behind `Tenant`, sharding later (e.g., 64 hash-sharded `RwLock<HashMap>` tables to shrink resize pauses at 10M+ keys) is a localized change.
+
 ---
 
 ## 3. SET write path and concurrency control
@@ -194,6 +197,9 @@ Copying a 1 MiB value under the read lock raised lock hold time from 0.39 µs to
 **Why a separate `ReadError` instead of reusing `Rejection`?**
 `Store::get` can only fail with `ReadError::Busy` (in-flight budget full) or `ReadError::Unavailable` (server stopping or poisoned map lock). Keeping it separate ensures a `GET` that races with clean shutdown closes the socket instead of replying `-ERR WRITES_UNAVAILABLE`.
 
+**Why not a single-threaded event loop like Redis?**
+Default Redis avoids stalling `GET`s by relaxing durability: with `appendfsync everysec`, the main loop writes to the OS page cache and replies `+OK` immediately while a background thread calls `fsync` once per second (a power cut can lose up to ~1 second of acknowledged writes). Under our stricter contract (like Redis `appendfsync always`), syncing on the main loop blocks every `GET` behind every ~400 µs disk sync. Offloading `fdatasync` from a single event loop to a background writer thread avoids sync stalls and `RwLock`, but still caps all `GET` parsing, hashing, and socket I/O to one CPU core and requires an async reactor; worker threads + `RwLock` scale `GET`s across cores (~0.92M GETs/s on the 4-core VM).
+
 ---
 
 ## 5. Storage format, recovery, and durability
@@ -279,6 +285,9 @@ A small queue can still hold huge values: with 112 clients sending large values,
 
 **What are the internal buffer sizes?**
 A 4 KiB `BufReader` per connection, a 64 KiB `BufReader` for log recovery, and a reusable `Writer::append_buffer` (which grows up to `--batch-bytes` while encoding a batch and shrinks back to 64 KiB afterward). Both the listener and the writer sleep when idle, with no polling timers.
+
+**How would you store a multi-GB file (e.g., 2 GB)?**
+Single `SET` payloads default to 1 KiB key + 1 MiB value (hard format max: 1 MiB key + 64 MiB value). With this store as-is, raise tenant/node quotas above 2 GiB, upload fixed-size chunks under versioned keys (e.g., 2,048 × 1 MiB), wait for `+OK` on all chunks, and write one small manifest key last as the atomic publish point (noting that without `DELETE` and compaction, abandoned uploads or replaced versions remain in RAM and `append.aof`). Raising `MAX_VALUE` to 2 GB would stall the single writer for seconds (~4 s just for 0.50 GB/s CRC-32C plus write and `fdatasync`), double transient memory (~2 GB frame buffer + ~2 GB `append_buffer`), risk hitting the 5 s `io_timeout`, and force full-file retries on disconnect. If multi-GB blobs are a primary workload, stream them out-of-band to content-addressed files or object storage (`fsync` + atomic `rename`) and store only the metadata pointer (path/URL, size, SHA-256) in `kv-store`.
 
 <details>
 <summary>Optional Tokio server (`crates/tokio-server`)</summary>
